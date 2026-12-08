@@ -11,7 +11,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+
+# 装依赖走哪个 PyPI 源。默认官方源；国内网络直连 pypi.org 会被重置
+# （SSL: UNEXPECTED_EOF_WHILE_READING），在 .env 里改成清华/阿里镜像即可，
+# 改完 docker compose build 一次，不需要动这个文件。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.txt
 
 COPY app ./app
 COPY static ./static

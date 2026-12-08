@@ -17,7 +17,11 @@ services:
     restart: unless-stopped
 
   api:
-    build: .
+    build:
+      context: .
+      # 装依赖的 PyPI 源，由 .env 的 PIP_INDEX_URL 决定（默认官方源）
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     env_file: .env
     environment:
       DATABASE_URL: postgresql://agent:${POSTGRES_PASSWORD:-agentpass}@db:5432/agent
@@ -43,7 +47,10 @@ services:
     restart: unless-stopped
 
   worker:
-    build: .
+    build:
+      context: .
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     command: ["python", "-m", "app.worker"]
     env_file: .env
     environment:
