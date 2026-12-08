@@ -251,8 +251,15 @@ function authHeaders() {
   return state.token ? { Authorization: "Bearer " + state.token } : {};
 }
 function setToken(value) {
-  state.token = (value || "").trim();
-  localStorage.setItem("pa_token", state.token);
+  // 粘贴时最常见的三种错误，这里直接吃掉：整行 .env、带 Bearer 前缀、带引号
+  const v = String(value || "").trim()
+    .replace(/^api_token\s*=\s*/i, "")
+    .replace(/^authorization\s*:\s*bearer\s+/i, "")
+    .replace(/^bearer\s+/i, "")
+    .replace(/^["']|["']$/g, "")
+    .trim();
+  state.token = v;
+  localStorage.setItem("pa_token", v);
 }
 /* token 没填或填错时，所有接口都只回一句 401「token 无效」，
    但这句话不告诉你去哪改，表现就是"上传失败"。这里把它变成可操作的提示。 */
@@ -757,6 +764,7 @@ const tokenEl = $("token");
 tokenEl.value = state.token;
 tokenEl.addEventListener("change", async () => {
   setToken(tokenEl.value);
+  tokenEl.value = state.token;   // 回显清洗后的值，让人看到确实只留了 token 本身
   await checkToken();
   route();
 });
