@@ -770,8 +770,24 @@ tokenEl.addEventListener("change", async () => {
 });
 
 bindChat();
-checkToken();
 route();
+
+/* 服务端没设 API_TOKEN 时鉴权是关的，就别再让人填了 */
+async function initAuth() {
+  let required = true;
+  try {
+    const h = await (await fetch("/health")).json();
+    required = h.auth_required !== false;
+  } catch (e) { /* 拿不到 health 就按需要鉴权处理，宁可多问一次 */ }
+  if (!required) {
+    tokenEl.classList.add("hidden");
+    $("tok-state").textContent = "";
+    hideBanner();
+    return;
+  }
+  await checkToken();
+}
+initAuth();
 </script>
 </body>
 </html>

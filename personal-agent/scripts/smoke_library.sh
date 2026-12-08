@@ -9,12 +9,13 @@ cd "$(dirname "$0")/.."
 
 BASE="${PA_URL:-http://127.0.0.1:8080}"
 TOKEN="${PA_TOKEN:-$(grep '^API_TOKEN=' .env 2>/dev/null | cut -d= -f2)}"
-if [ -z "${TOKEN:-}" ]; then
-  echo "✗ 找不到 API_TOKEN（.env 里没有，也没设 PA_TOKEN）"
-  exit 1
+# .env 里 API_TOKEN 留空 = 服务端关了鉴权，这时不带 Authorization 头
+if [ -n "${TOKEN:-}" ]; then
+  api() { curl -sS -H "Authorization: Bearer $TOKEN" "$@"; }
+else
+  echo "→ .env 里没有 API_TOKEN，按未启用鉴权处理"
+  api() { curl -sS "$@"; }
 fi
-
-api() { curl -sS -H "Authorization: Bearer $TOKEN" "$@"; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

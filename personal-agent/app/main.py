@@ -41,6 +41,13 @@ async def lifespan(_: FastAPI):
         settings.strong_ready,
         settings.dsh_enabled,
     )
+    if settings.api_token:
+        log.info("鉴权：已开启（API_TOKEN 已设置）")
+    else:
+        log.warning(
+            "鉴权：**已关闭**（API_TOKEN 为空）。能连上本端口的任何人都可以读写资料库，"
+            "请勿把该端口映射到公网"
+        )
     try:
         yield
     finally:
@@ -54,8 +61,10 @@ def require_token(
     authorization: Annotated[str | None, Header()] = None,
     x_api_token: Annotated[str | None, Header()] = None,
 ) -> None:
+    # API_TOKEN 留空 = 关闭鉴权。此时的边界是"能连上这个端口的人都能读写资料库"，
+    # 只适合本机访问或可信内网，端口绝不能往公网映射。
     if not settings.api_token:
-        raise HTTPException(500, "服务端未设置 API_TOKEN")
+        return
     token = ""
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
@@ -118,6 +127,8 @@ async def health() -> dict:
         "embed_model": settings.local_embed_model,
         "strong_ready": settings.strong_ready,
         "dsh": settings.dsh_enabled,
+        # 前端据此决定要不要显示 token 输入框
+        "auth_required": bool(settings.api_token),
     }
     try:
         async with db.pool().acquire() as conn:
