@@ -12,21 +12,23 @@
   html, body { margin:0; height:100%; }
   body { background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;
          display:grid; grid-template-columns:190px 1fr; grid-template-rows:auto auto 1fr; height:100dvh; overflow:hidden; }
-  header { grid-column:1 / -1; padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; background:var(--card); }
-  /* 没填 / 填错 API_TOKEN 时的提示条。放 header 下面单独一行，不挤布局。 */
-  #banner { display:none; grid-column:1 / -1; align-items:center; gap:8px; padding:8px 14px; font-size:12.5px; line-height:1.5;
+  header { grid-row:1; grid-column:1 / -1; padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; background:var(--card); }
+  /* 没填 / 填错 API_TOKEN 时的提示条。放 header 下面单独一行，不挤布局。
+     注意四个区域都要写死 grid-row：提示条 display:none 时不占位，
+     靠自动排列的话 nav/main 会掉到第二行（auto），内容区就撑不满整屏。 */
+  #banner { display:none; grid-row:2; grid-column:1 / -1; align-items:center; gap:8px; padding:8px 14px; font-size:12.5px; line-height:1.5;
             background:#fff7ed; color:#9a3412; border-bottom:1px solid #fed7aa; }
   #banner.show { display:flex; }
   #banner code { background:rgba(0,0,0,.07); padding:1px 5px; border-radius:4px; font:12px ui-monospace,monospace; }
   @media (prefers-color-scheme: dark) { #banner { background:#2a1c07; color:#fbbf24; border-bottom-color:#4a3410; } }
   header b { font-weight:600; }
   header .spacer { flex:1; }
-  nav { border-right:1px solid var(--line); background:var(--card); padding:10px 8px; display:flex; flex-direction:column; gap:4px; overflow-y:auto; }
+  nav { grid-row:3; grid-column:1; border-right:1px solid var(--line); background:var(--card); padding:10px 8px; display:flex; flex-direction:column; gap:4px; overflow-y:auto; }
   nav a { display:block; padding:9px 12px; border-radius:9px; color:var(--fg); text-decoration:none; font-size:14px; }
   nav a:hover { background:var(--bg); }
   nav a.active { background:var(--accent); color:#fff; font-weight:600; }
   nav .nav-hint { margin-top:auto; font-size:11px; color:var(--muted); padding:8px 12px; line-height:1.5; }
-  main { position:relative; overflow:hidden; }
+  main { grid-row:3; grid-column:2; position:relative; overflow:hidden; }
   .view { position:absolute; inset:0; display:none; overflow-y:auto; padding:16px 18px; }
   .view.active { display:block; }
   #view-chat.active { display:flex; flex-direction:column; padding:0; overflow:hidden; }
@@ -76,6 +78,9 @@
   table.docs tbody tr { cursor:pointer; }
   table.docs tbody tr:hover { background:var(--card); }
   .num { font-family:ui-monospace,monospace; color:var(--muted); white-space:nowrap; }
+  /* 合并成一行后，"另一版"的编号是个链接，别让它看起来像普通文字 */
+  a.pair-a { color:var(--accent); text-decoration:none; font-family:ui-monospace,monospace; }
+  a.pair-a:hover { text-decoration:underline; }
   .t-main { font-weight:500; }
   .t-sub { color:var(--muted); font-size:12.5px; }
   .empty { color:var(--muted); padding:24px 4px; font-size:13.5px; }
@@ -225,8 +230,10 @@
         <label>中文名<input class="input" id="e-zh"></label>
         <label>英文名<input class="input" id="e-en"></label>
         <label>标签（逗号分隔）<input class="input" id="e-tags"></label>
+        <label>配对编号（中英对照，填另一份的编号）<input class="input" id="e-pair" placeholder="例如 15"></label>
       </div>
       <button class="btn" id="e-save">保存</button>
+      <button class="btn ghost small" id="e-unpair" hidden>解除配对</button>
       <span class="hint" id="e-msg"></span>
     </div>
   </section>
@@ -319,6 +326,16 @@ function esc(text) {
   return String(text == null ? "" : text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function fmtNum(n) { return n == null ? "—" : String(n).padStart(4, "0"); }
+/* 判断哪一份是中文版。不能只看 lang：双语排版或封面是英文的 PDF，
+   正文明明是中文也会被判成 en。文件名往往更可靠。 */
+function looksChinese(d) {
+  if (!d) return false;
+  if (d.title_zh) return true;
+  if (d.lang === "zh") return true;
+  const name = d.original_name || "";
+  if (/[\u4e00-\u9fff]/.test(name)) return true;
+  return /中文|中译|译本|简体|translated/i.test(name);
+}
 function fmtTime(iso) { return iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : ""; }
 function bubble(container, role, text, meta, cites) {
   const el = document.createElement("div");
@@ -499,8 +516,10 @@ function pollJob(jobId) {
             <span class="hint" style="color:var(--bad)">${esc(f.error)}</span></div>`;
         });
         (r.skipped_items || []).forEach((s) => {
-          html += `<div class="res-doc"><span class="num">—</span><span>${esc(s.file)}</span>
-            <span class="hint">${esc(s.reason || "跳过")}</span></div>`;
+          const label = s.doc_id
+            ? `<a href="#/doc/${encodeURIComponent(s.doc_id)}">${esc(s.reason || "已存在")}</a>`
+            : `<span class="hint">${esc(s.reason || "跳过")}</span>`;
+          html += `<div class="res-doc"><span class="num">—</span><span>${esc(s.file)}</span>${label}</div>`;
         });
         html += `<div style="margin-top:10px"><a class="btn small" href="#/library">去资料浏览</a></div>`;
         $("job-result").innerHTML = html;
@@ -544,26 +563,59 @@ async function loadLibrary() {
   body.innerHTML = `<tr><td colspan="9" class="empty">加载中…</td></tr>`;
   try {
     const data = await api("/library/docs?" + params.toString());
-    $("lib-count").textContent = `共 ${data.count} 份`;
     if (!data.docs.length) {
       body.innerHTML = `<tr><td colspan="9" class="empty">还没有资料。先去「资料整理」上传一批。</td></tr>`;
       return;
     }
-    body.innerHTML = data.docs.map((d) => `
-      <tr data-id="${esc(d.id)}">
-        <td class="num">#${fmtNum(d.seq)}</td>
-        <td><div class="t-main">${esc(d.title_zh || "—")}</div>
-            <div class="t-sub">${esc(d.original_name || "")}</div></td>
-        <td>${esc(d.title_en || "—")}</td>
-        <td>${esc(CATS[d.category] || d.category || "未分类")}</td>
-        <td>${(d.tags || []).slice(0, 4).map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</td>
-        <td>${esc(d.lang || "—")}</td>
-        <td>${d.pages == null ? "—" : d.pages}</td>
-        <td>${d.pair_id ? "有" : "—"}</td>
-        <td>${esc(STATUS[d.status] || d.status || "")}</td>
+    /* 同一份资料的中英文两版合并成一行：并排两行看不出关系，看着也乱 */
+    const byId = new Map(data.docs.map((d) => [d.id, d]));
+    const seen = new Set();
+    const rows = [];
+    for (const d of data.docs) {
+      if (seen.has(d.id)) continue;
+      const mate = d.pair_id ? byId.get(d.pair_id) : null;
+      seen.add(d.id);
+      if (mate) seen.add(mate.id);
+      const both = mate ? [d, mate] : [d];
+      // 哪份是中文版、哪份是英文版，各自的名字和文件名都要露出来，
+      // 否则"只传了中文版"看起来像"只有英文版"
+      const zhDoc = both.find(looksChinese) || d;
+      const enDoc = both.find((x) => x !== zhDoc) || zhDoc;
+      const sameDoc = enDoc === zhDoc;
+      const zhName = zhDoc.title_zh || zhDoc.original_name || "—";
+      const zhFile = zhDoc.title_zh ? (zhDoc.original_name || "") : "";
+      const enName = enDoc.title_en || (sameDoc ? "—" : enDoc.original_name) || "—";
+      const enFile = enDoc.title_en && !sameDoc ? (enDoc.original_name || "") : "";
+      const tags = [...new Set(both.flatMap((x) => x.tags || []))].slice(0, 4);
+      // 行点开的是中文版那一份，和行里显示的中文标题对得上
+      const main = zhDoc;
+      const alt = mate ? enDoc : null;
+      rows.push({ main, alt, zhName, zhFile, enName, enFile, tags });
+    }
+    $("lib-count").textContent = rows.length === data.count
+      ? `共 ${data.count} 份`
+      : `共 ${rows.length} 项 / ${data.count} 份文件`;
+    body.innerHTML = rows.map(({ main, alt, zhName, zhFile, enName, enFile, tags }) => `
+      <tr data-id="${esc(main.id)}">
+        <td class="num">#${fmtNum(main.seq)}${alt
+          ? `<div class="t-sub"><a class="pair-a" href="#/doc/${encodeURIComponent(alt.id)}" title="打开这一份的另一语言版本">#${fmtNum(alt.seq)}</a></div>`
+          : ""}</td>
+        <td><div class="t-main">${esc(zhName)}</div>
+            ${zhFile ? `<div class="t-sub">${esc(zhFile)}</div>` : ""}</td>
+        <td><div class="t-main">${esc(enName)}</div>
+            ${enFile ? `<div class="t-sub">${esc(enFile)}</div>` : ""}</td>
+        <td>${esc(CATS[main.category] || main.category || "未分类")}</td>
+        <td>${tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</td>
+        <td>${alt ? "中/英" : esc(main.lang || "—")}</td>
+        <td>${main.pages == null ? "—" : main.pages}</td>
+        <td>${alt ? "已配对" : "—"}</td>
+        <td>${esc(STATUS[main.status] || main.status || "")}</td>
       </tr>`).join("");
     body.querySelectorAll("tr[data-id]").forEach((tr) => {
-      tr.addEventListener("click", () => { location.hash = "#/doc/" + encodeURIComponent(tr.dataset.id); });
+      tr.addEventListener("click", (e) => {
+        if (e.target.closest("a")) return;   // 点"另一版"的链接不要跳到主条目
+        location.hash = "#/doc/" + encodeURIComponent(tr.dataset.id);
+      });
     });
   } catch (err) {
     body.innerHTML = `<tr><td colspan="9" class="empty" style="color:var(--bad)">${esc(err.message)}</td></tr>`;
@@ -609,6 +661,16 @@ function bindDoc() {
     }
   });
   $("e-save").addEventListener("click", saveDocEdits);
+  $("e-unpair").addEventListener("click", async () => {
+    try {
+      await api(`/library/docs/${encodeURIComponent(state.docId)}/unpair`, { method: "POST" });
+      $("e-msg").textContent = "已解除配对";
+      loadDoc(state.docId);
+      loadLibrary();
+    } catch (err) {
+      $("e-msg").textContent = "解除失败：" + err.message;
+    }
+  });
 }
 function switchTab(name) {
   document.querySelectorAll(".tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
@@ -638,7 +700,9 @@ async function loadDoc(id) {
         <span>${esc(CATS[d.category] || d.category || "未分类")}</span>
         <span>${esc(d.lang || "?")}</span>
         <span>${d.pages == null ? "?" : d.pages} 页</span>
-        <span>${d.pair_id ? "有对照译文" : "无译文"}</span>
+        <span>${d.pair_id
+          ? `<a class="pair-a" href="#/doc/${encodeURIComponent(d.pair_id)}">对照译文 #${fmtNum(d.pair_seq)}</a>`
+          : "无译文"}</span>
         <span>${esc(STATUS[d.status] || d.status || "")}</span>
         <span>${esc(d.original_name || "")}</span>
         <span>${fmtTime(d.created_at)}</span>
@@ -653,6 +717,9 @@ async function loadDoc(id) {
     $("e-zh").value = d.title_zh || "";
     $("e-en").value = d.title_en || "";
     $("e-tags").value = (d.tags || []).join(", ");
+    $("e-pair").value = d.pair_seq ? String(d.pair_seq) : "";
+    $("e-pair").dataset.current = $("e-pair").value;   // 用来判断"配对有没有改过"
+    $("e-unpair").hidden = !d.pair_id;
     loadDocFile(d);
     if (d.status === "failed" && analysis.error) {
       $("doc-file").innerHTML = `<div class="hint" style="color:var(--bad)">入库失败：${esc(analysis.error)}</div>`;
@@ -733,6 +800,8 @@ async function openThread(id) {
 }
 async function saveDocEdits() {
   const tags = $("e-tags").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+  const pairEl = $("e-pair");
+  const pairRaw = pairEl.value.trim().replace(/^#/, "");
   $("e-msg").textContent = "保存中…";
   try {
     await api("/library/docs/" + encodeURIComponent(state.docId), {
@@ -745,8 +814,22 @@ async function saveDocEdits() {
         tags,
       }),
     });
+    // 配对编号变了才动配对关系，没改就不去碰
+    if (pairRaw !== (pairEl.dataset.current || "")) {
+      if (pairRaw) {
+        const seq = Number(pairRaw);
+        if (!Number.isInteger(seq) || seq <= 0) throw new Error("配对编号要填数字，例如 15");
+        await api(`/library/docs/${encodeURIComponent(state.docId)}/pair`, {
+          method: "POST",
+          body: JSON.stringify({ seq }),
+        });
+      } else {
+        await api(`/library/docs/${encodeURIComponent(state.docId)}/unpair`, { method: "POST" });
+      }
+    }
     $("e-msg").textContent = "已保存";
     loadDoc(state.docId);
+    loadLibrary();
   } catch (err) {
     $("e-msg").textContent = "保存失败：" + err.message;
   }

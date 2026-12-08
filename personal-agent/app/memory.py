@@ -13,6 +13,7 @@ import yaml
 
 from .config import settings
 from .db import pool
+from .docmeta import clean_text
 
 _lock = threading.Lock()
 _cache: tuple[float, dict] | None = None
@@ -107,6 +108,6 @@ async def append_episode(
                 "insert into episodes (session_id, role, content, meta) values ($1, $2, $3, $4::jsonb)",
                 session_id,
                 role,
-                content,
+                clean_text(content),
                 payload,
             )

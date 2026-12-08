@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from . import db, dsh, llm, memory, retrieval, router
 from . import library
 from .config import settings
+from .docmeta import clean_text
 from .prompts import build_system, build_user_message
 
 log = logging.getLogger("api")
@@ -465,6 +466,13 @@ async def library_detail(doc_id: str) -> dict:
             item[key] = item[key].isoformat()
     item["threads"] = threads
     item["exists"] = Path(item["path"]).exists()
+    # 前端要显示"对照译文 #0015"，直接给编号省一次查询
+    item["pair_seq"] = None
+    if item.get("pair_id"):
+        async with db.pool().acquire() as conn:
+            item["pair_seq"] = await conn.fetchval(
+                "select seq from docs where id = $1", item["pair_id"]
+            )
     return item
 
 
@@ -495,6 +503,38 @@ async def library_patch(doc_id: str, patch: DocPatch) -> dict:
     if row is None:
         raise HTTPException(404, "文档不存在")
     return {"ok": True, "doc": dict(row)}
+
+
+class PairRequest(BaseModel):
+    seq: int
+
+
+@app.post("/library/docs/{doc_id}/pair", dependencies=AUTH)
+async def library_pair(doc_id: str, req: PairRequest) -> dict:
+    """手动配对：把这份和编号 seq 那份设为中英对照（自动配对认错时的兜底）。"""
+    async with db.pool().acquire() as conn:
+        me = await conn.fetchrow("select id, seq from docs where id = $1", doc_id)
+        if me is None:
+            raise HTTPException(404, "文档不存在")
+        other = await conn.fetchrow("select id, seq from docs where seq = $1", req.seq)
+        if other is None:
+            raise HTTPException(404, f"没有编号 #{req.seq:04d} 的文档")
+        if other["id"] == doc_id:
+            raise HTTPException(400, "不能和自己配对")
+    await library.pair_docs(doc_id, other["id"])
+    return {"ok": True, "doc_id": doc_id, "pair_id": other["id"], "pair_seq": other["seq"]}
+
+
+@app.post("/library/docs/{doc_id}/unpair", dependencies=AUTH)
+async def library_unpair(doc_id: str) -> dict:
+    old = await library.unpair(doc_id)
+    return {"ok": True, "doc_id": doc_id, "removed": old}
+
+
+@app.post("/library/pairs/rebuild", dependencies=AUTH)
+async def library_pairs_rebuild() -> dict:
+    """按当前匹配规则重跑一遍未配对的文档（改了匹配逻辑之后用）。"""
+    return await library.rebuild_pairs()
 
 
 @app.get("/library/docs/{doc_id}/file", dependencies=AUTH)
@@ -672,7 +712,7 @@ async def library_chat(doc_id: str, req: DocChatRequest) -> dict:
             await conn.execute(
                 "insert into doc_messages (thread_id, role, content) values ($1, 'user', $2)",
                 thread_id,
-                question,
+                clean_text(question),
             )
             await conn.execute(
                 """
@@ -680,7 +720,7 @@ async def library_chat(doc_id: str, req: DocChatRequest) -> dict:
                 values ($1, 'assistant', $2, $3::jsonb)
                 """,
                 thread_id,
-                answer,
+                clean_text(answer),
                 json.dumps(citations, ensure_ascii=False),
             )
             await conn.execute("update doc_threads set updated_at = now() where id = $1", thread_id)

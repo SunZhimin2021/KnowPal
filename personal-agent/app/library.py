@@ -145,49 +145,117 @@ async def insert_doc(doc_id: str, seq: int, path: Path, rel: str, meta: dict, di
         )
 
 
-async def link_translation(doc_id: str, meta: dict) -> str | None:
-    """在已入库的文档里找同一份的另一语言版本，双向写 pair_id。"""
-    lang = meta.get("lang")
-    if lang not in {"zh", "en"}:
-        return None
+# 配对阈值。同一个语言的两份要配上的话，证据必须更强——因为中译稿的
+# 正文可能整段是英文（双语排版、前几页是英文原文），lang 会被误判成和原文一致。
+_SAME_LANG_THRESHOLD = 0.85
+_CROSS_LANG_THRESHOLD = 0.6
+
+
+def _as_meta(row: dict) -> dict:
+    """行记录 → match_score 需要的形状。doc_number 藏在 analysis 里。"""
+    item = dict(row)
+    analysis = item.get("analysis")
+    if isinstance(analysis, str):
+        try:
+            analysis = json.loads(analysis)
+        except ValueError:
+            analysis = {}
+    item["doc_number"] = (analysis or {}).get("doc_number", "") or ""
+    return item
+
+
+async def _unpaired_candidates(doc_id: str) -> list[dict]:
     async with pool().acquire() as conn:
         rows = await conn.fetch(
             """
-            select id, lang, title_key, original_name, title_en, title_zh, analysis
+            select id, seq, lang, title_key, original_name, title_en, title_zh, analysis
               from docs
              where id <> $1
-               and coalesce(lang, '') <> $2
                and coalesce(lang, '') in ('zh', 'en')
                and pair_id is null
              order by seq desc
              limit 400
             """,
             doc_id,
-            lang,
         )
-    best_id, best_score = None, 0.0
-    for row in rows:
-        item = dict(row)
-        analysis = item.get("analysis")
-        if isinstance(analysis, str):
-            try:
-                analysis = json.loads(analysis)
-            except ValueError:
-                analysis = {}
-        item["doc_number"] = (analysis or {}).get("doc_number", "") or item.get("doc_number") or ""
+    return [_as_meta(dict(row)) for row in rows]
+
+
+async def pair_docs(doc_id: str, other_id: str) -> None:
+    async with pool().acquire() as conn:
+        async with conn.transaction():
+            # 先解开双方原有的配对，避免出现三角关系
+            await conn.execute(
+                "update docs set pair_id = null where id in ($1, $2) or pair_id in ($1, $2)",
+                doc_id,
+                other_id,
+            )
+            await conn.execute(
+                "update docs set pair_id = $2, updated_at = now() where id = $1", doc_id, other_id
+            )
+            await conn.execute(
+                "update docs set pair_id = $2, updated_at = now() where id = $1", other_id, doc_id
+            )
+
+
+async def link_translation(doc_id: str, meta: dict) -> str | None:
+    """在已入库的文档里找同一份的另一版本，双向写 pair_id。"""
+    lang = meta.get("lang")
+    if lang not in {"zh", "en"}:
+        return None
+    best_id, best_score = None, -1.0
+    for item in await _unpaired_candidates(doc_id):
         score = match_score(meta, item)
-        if score > best_score:
+        threshold = _SAME_LANG_THRESHOLD if item.get("lang") == lang else _CROSS_LANG_THRESHOLD
+        if score >= threshold and score > best_score:
             best_id, best_score = item["id"], score
-    if best_id and best_score >= 0.6:
-        async with pool().acquire() as conn:
-            await conn.execute(
-                "update docs set pair_id = $2, updated_at = now() where id = $1", doc_id, best_id
-            )
-            await conn.execute(
-                "update docs set pair_id = $2, updated_at = now() where id = $1", best_id, doc_id
-            )
+    if best_id:
+        await pair_docs(doc_id, best_id)
         return best_id
     return None
+
+
+async def unpair(doc_id: str) -> str | None:
+    """解除配对，两边都清空。"""
+    async with pool().acquire() as conn:
+        async with conn.transaction():
+            old = await conn.fetchval("select pair_id from docs where id = $1", doc_id)
+            await conn.execute(
+                "update docs set pair_id = null, updated_at = now() where id = $1", doc_id
+            )
+            if old:
+                await conn.execute(
+                    "update docs set pair_id = null, updated_at = now() where id = $1", old
+                )
+    return old
+
+
+async def rebuild_pairs() -> dict:
+    """按当前规则把未配对的文档重跑一遍。改过匹配逻辑后用它补齐历史数据。"""
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            """
+            select id, seq, lang, title_key, original_name, title_en, title_zh, analysis
+              from docs
+             where pair_id is null
+               and status = 'ready'
+               and coalesce(lang, '') in ('zh', 'en')
+             order by seq
+            """
+        )
+    pairs = []
+    paired_ids: set[str] = set()
+    for row in rows:
+        item = _as_meta(dict(row))
+        # 前面刚配上的不能再作为"落单"的一份参与匹配，否则会把刚配好的抢走
+        if item["id"] in paired_ids:
+            continue
+        mate = await link_translation(item["id"], item)
+        if mate:
+            paired_ids.add(item["id"])
+            paired_ids.add(mate)
+            pairs.append({"doc_id": item["id"], "seq": item["seq"], "pair_id": mate})
+    return {"checked": len(rows), "pairs": pairs}
 
 
 async def process_file(path: Path, rel: str) -> dict:
@@ -202,10 +270,13 @@ async def process_file(path: Path, rel: str) -> dict:
             "select id, seq, title_zh, title_en, status, path from docs where sha256 = $1", digest
         )
     if existing and existing["status"] == "ready":
+        # 说清楚"它已经在库里、是哪一号"，否则用户会以为文件被拒了
+        label = existing["title_zh"] or existing["title_en"] or ""
+        where = f"已入库为 #{existing['seq']:04d}" + (f"《{label}》" if label else "")
         return {
             "skipped": True,
             "file": rel,
-            "reason": "已存在（内容相同）",
+            "reason": f"{where}，内容完全相同，没有重复入库",
             "doc_id": existing["id"],
             "seq": existing["seq"],
         }

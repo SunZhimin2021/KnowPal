@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import llm
 from .db import pool
-from .docmeta import read_docx
+from .docmeta import clean_text, read_docx
 from .retrieval import vector_literal
 
 TEXT_SUFFIXES = {".md", ".markdown", ".txt", ".rst"}
@@ -47,6 +47,8 @@ def split_paragraphs(text: str) -> list[str]:
 
 
 def chunk_text(text: str, size: int = 600, overlap: int = 80) -> list[str]:
+    # PDF 抽出来的文本可能含 NUL 等控制字符，Postgres 存不进去，先清掉
+    text = clean_text(text)
     chunks: list[str] = []
     buffer = ""
     for para in split_paragraphs(text):

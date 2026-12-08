@@ -170,6 +170,8 @@ _NAME_STOP = {
     "pdf", "doc", "docx", "txt", "md", "rst", "ppt", "pptx", "xls", "xlsx", "html",
     "final", "draft", "copy", "version", "ver", "rev", "new", "old",
     "the", "and", "for", "with", "from", "into", "about",
+    # 中译稿文件名里的常见后缀，剥掉之后和原文文件名才可比
+    "translated", "translation", "translate", "chinese", "english", "simplified",
 }
 
 
@@ -216,6 +218,18 @@ def strip_json(raw: str) -> str:
     return text[start : end + 1] if start >= 0 and end > start else text
 
 
+# Postgres 的 text 类型存不了 NUL（0x00），而 PDF 抽取的文本和模型输出都可能带。
+# 不清理的话整个插入会失败，报 "invalid byte sequence for encoding UTF8: 0x00"，
+# 从这条报错完全看不出是哪份文档、哪个字段。
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_text(value, limit: int = 0) -> str:
+    """去掉控制字符（保留 \\t \\n），供所有写库前的文本过一遍。"""
+    text = _CTRL_RE.sub("", str(value or "")).strip()
+    return text[:limit] if limit > 0 else text
+
+
 def norm_list(value, limit: int) -> list[str]:
     if isinstance(value, str):
         value = [value]
@@ -223,28 +237,28 @@ def norm_list(value, limit: int) -> list[str]:
         return []
     out: list[str] = []
     for item in value:
-        text = str(item).strip()
+        text = clean_text(item)[:40]
         if text and text not in out:
-            out.append(text[:40])
+            out.append(text)
     return out[:limit]
 
 
 def normalize_analysis(raw: dict) -> dict:
-    category = str(raw.get("category") or "").strip().lower()
+    category = clean_text(raw.get("category")).lower()
     if category not in CATEGORY_KEYS:
         category = ""
-    lang = str(raw.get("lang") or "").strip().lower()
+    lang = clean_text(raw.get("lang")).lower()
     if lang not in {"zh", "en", "mixed", "unknown"}:
         lang = ""
     return {
         "category": category,
-        "title_zh": str(raw.get("title_zh") or "").strip()[:200],
-        "title_en": str(raw.get("title_en") or "").strip()[:200],
+        "title_zh": clean_text(raw.get("title_zh"), 200),
+        "title_en": clean_text(raw.get("title_en"), 200),
         "lang": lang,
-        "summary": str(raw.get("summary") or "").strip()[:1200],
+        "summary": clean_text(raw.get("summary"), 1200),
         "key_points": norm_list(raw.get("key_points"), 5),
         "tags": norm_list(raw.get("tags"), 6),
-        "doc_number": str(raw.get("doc_number") or "").strip()[:80],
+        "doc_number": clean_text(raw.get("doc_number"), 80),
         "is_translation": bool(raw.get("is_translation")),
     }
 
@@ -270,10 +284,17 @@ def match_score(a: dict, b: dict) -> float:
         if ta and tb:
             score = max(score, len(ta & tb) / len(ta | tb))
             score = max(score, 0.9 * len(ta & tb) / min(len(ta), len(tb)))
+    # 文件名比模型起的标题可靠：同一份的中英文两版通常只差 _translated / 中文版 这类后缀。
+    # 但要用 Jaccard 而不是"有共同词就算 0.7"——否则两份不同的 NIST Technical Brief
+    # 会仅仅因为共享 nist/technical/brief 就被配到一起。
     wa = name_words(a.get("original_name", ""))
     wb = name_words(b.get("original_name", ""))
-    if wa and wb and (wa & wb):
-        score = max(score, 0.7)
+    if wa and wb:
+        overlap, union = len(wa & wb), len(wa | wb)
+        if overlap and union:
+            jac = overlap / union
+            if jac >= 0.75:  # 只认高度重合
+                score = max(score, jac)
     na, nb = (a.get("doc_number") or "").lower(), (b.get("doc_number") or "").lower()
     if na and na == nb:
         score = max(score, 0.95)
