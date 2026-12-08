@@ -1,0 +1,701 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>个人助理</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --fg:#111827; --card:#fff; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; --warn:#b45309; --bad:#dc2626; --ok:#059669; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0b0f17; --fg:#e5e7eb; --card:#151b26; --muted:#9ca3af; --line:#26303d; --accent:#60a5fa; --warn:#f59e0b; --bad:#f87171; --ok:#34d399; } }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; }
+  body { background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;
+         display:grid; grid-template-columns:190px 1fr; grid-template-rows:auto 1fr; height:100dvh; overflow:hidden; }
+  header { grid-column:1 / -1; padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; background:var(--card); }
+  header b { font-weight:600; }
+  header .spacer { flex:1; }
+  nav { border-right:1px solid var(--line); background:var(--card); padding:10px 8px; display:flex; flex-direction:column; gap:4px; overflow-y:auto; }
+  nav a { display:block; padding:9px 12px; border-radius:9px; color:var(--fg); text-decoration:none; font-size:14px; }
+  nav a:hover { background:var(--bg); }
+  nav a.active { background:var(--accent); color:#fff; font-weight:600; }
+  nav .nav-hint { margin-top:auto; font-size:11px; color:var(--muted); padding:8px 12px; line-height:1.5; }
+  main { position:relative; overflow:hidden; }
+  .view { position:absolute; inset:0; display:none; overflow-y:auto; padding:16px 18px; }
+  .view.active { display:block; }
+  #view-chat.active { display:flex; flex-direction:column; padding:0; overflow:hidden; }
+
+  h2 { font-size:17px; margin:0 0 4px; }
+  .hint { color:var(--muted); font-size:12.5px; }
+  .page-head { margin-bottom:14px; }
+  .btn { border:0; border-radius:9px; padding:9px 14px; background:var(--accent); color:#fff; font:inherit; font-size:14px; font-weight:600; cursor:pointer; }
+  .btn:disabled { opacity:.45; cursor:default; }
+  .btn.ghost { background:var(--card); color:var(--fg); border:1px solid var(--line); font-weight:500; }
+  .btn.small { padding:5px 10px; font-size:12.5px; }
+  .input, select, textarea { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:9px; padding:8px 10px; font:inherit; font-size:14px; }
+  input.token { border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:8px; padding:6px 8px; font:12px/1.4 ui-monospace,monospace; width:160px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#9ca3af; flex:none; }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); }
+
+  /* 对话页 */
+  #log { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  .msg { max-width:88%; padding:10px 13px; border-radius:14px; white-space:pre-wrap; word-break:break-word; }
+  .user { align-self:flex-end; background:var(--accent); color:#fff; border-bottom-right-radius:4px; }
+  .bot { align-self:flex-start; background:var(--card); border:1px solid var(--line); border-bottom-left-radius:4px; }
+  .meta { font-size:11px; color:var(--muted); margin-top:6px; }
+  .cite { font-size:12px; color:var(--muted); margin-top:6px; border-top:1px dashed var(--line); padding-top:6px; }
+  .composer { display:flex; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--card); }
+  .composer textarea { flex:1; resize:none; max-height:140px; }
+  .composer button { border:0; border-radius:10px; padding:0 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+
+  /* 资料整理 */
+  .uploader { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:14px; }
+  .panel { border:1px solid var(--line); background:var(--card); border-radius:12px; padding:14px; margin-bottom:14px; }
+  .hidden { display:none !important; }
+  .bar { height:6px; background:var(--bg); border-radius:99px; overflow:hidden; margin:10px 0 8px; }
+  .bar > i { display:block; height:100%; width:0; background:var(--accent); transition:width .25s; }
+  .job-head { display:flex; justify-content:space-between; font-size:13px; }
+  .res-doc { display:flex; gap:8px; padding:5px 0; border-bottom:1px solid var(--line); font-size:13px; align-items:baseline; }
+  .res-doc:last-child { border-bottom:0; }
+  .tag { display:inline-block; font-size:11.5px; padding:1px 7px; border-radius:99px; background:var(--bg); border:1px solid var(--line); color:var(--muted); margin-right:4px; }
+
+  /* 资料浏览 */
+  .filters { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; align-items:center; }
+  .filters input, .filters select { flex:0 1 auto; }
+  table.docs { width:100%; border-collapse:collapse; font-size:13.5px; }
+  table.docs th, table.docs td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  table.docs th { font-size:12px; color:var(--muted); font-weight:600; white-space:nowrap; }
+  table.docs tbody tr { cursor:pointer; }
+  table.docs tbody tr:hover { background:var(--card); }
+  .num { font-family:ui-monospace,monospace; color:var(--muted); white-space:nowrap; }
+  .t-main { font-weight:500; }
+  .t-sub { color:var(--muted); font-size:12.5px; }
+  .empty { color:var(--muted); padding:24px 4px; font-size:13.5px; }
+
+  /* 文档详情 */
+  .doc-title { font-size:19px; font-weight:600; margin:0 0 2px; }
+  .doc-meta { color:var(--muted); font-size:12.5px; display:flex; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+  .doc-summary { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px 13px; font-size:13.5px; margin-bottom:14px; white-space:pre-wrap; }
+  .tabs { display:flex; gap:6px; border-bottom:1px solid var(--line); margin-bottom:12px; }
+  .tabs button { background:none; border:0; border-bottom:2px solid transparent; padding:8px 12px; color:var(--muted); font:inherit; font-size:14px; cursor:pointer; }
+  .tabs button.active { color:var(--fg); border-bottom-color:var(--accent); font-weight:600; }
+  .tab-body { display:none; }
+  .tab-body.active { display:block; }
+  #doc-file iframe { width:100%; height:70vh; border:1px solid var(--line); border-radius:10px; background:#fff; }
+  pre.doc-text { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; white-space:pre-wrap; word-break:break-word; font-size:13px; max-height:70vh; overflow:auto; }
+  #doc-log { min-height:220px; max-height:52vh; overflow-y:auto; border:1px solid var(--line); border-radius:10px; background:var(--bg); padding:12px; display:flex; flex-direction:column; gap:10px; margin-bottom:10px; }
+  .chat-toolbar { display:flex; gap:10px; align-items:center; margin-bottom:10px; font-size:12.5px; color:var(--muted); }
+  .thread { border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:8px; cursor:pointer; background:var(--card); display:flex; justify-content:space-between; gap:10px; align-items:center; }
+  .thread:hover { border-color:var(--accent); }
+  .thread .t { font-size:13.5px; }
+  .thread .m { font-size:11.5px; color:var(--muted); }
+  .edit-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; margin-bottom:14px; }
+  .edit-grid label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+
+  @media (max-width: 760px) {
+    body { grid-template-columns:1fr; grid-template-rows:auto auto 1fr; }
+    nav { flex-direction:row; border-right:0; border-bottom:1px solid var(--line); padding:6px 8px; overflow-x:auto; }
+    nav a { white-space:nowrap; }
+    nav .nav-hint { display:none; }
+    .view { padding:12px; }
+    table.docs th:nth-child(7), table.docs td:nth-child(7),
+    table.docs th:nth-child(8), table.docs td:nth-child(8) { display:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="health"></span>
+  <b>个人助理</b>
+  <span class="spacer"></span>
+  <input class="token" id="token" placeholder="API_TOKEN" autocomplete="off">
+</header>
+
+<nav>
+  <a href="#/chat" data-nav="chat">对话</a>
+  <a href="#/intake" data-nav="intake">资料整理</a>
+  <a href="#/library" data-nav="library">资料浏览</a>
+  <div class="nav-hint">资料整理：上传目录或文件，后台分类分析。<br>资料浏览：按编号/分类/标签查，点进去可以问它。</div>
+</nav>
+
+<main>
+  <!-- 对话 -->
+  <section class="view" id="view-chat">
+    <div id="log"></div>
+    <form class="composer" id="form">
+      <textarea id="input" rows="1" placeholder="问点什么，或 /do 让 DSH 干活…"></textarea>
+      <button id="send" type="submit">发送</button>
+    </form>
+  </section>
+
+  <!-- 资料整理 -->
+  <section class="view" id="view-intake">
+    <div class="page-head">
+      <h2>资料整理</h2>
+      <div class="hint">选文件或整个目录。先落到临时目录，后台做分类、语言判断、中英文名提取和初步分析；处理完自动归档到永久目录。</div>
+    </div>
+    <div class="uploader">
+      <label class="btn ghost">选择文件<input id="pick-files" type="file" multiple hidden></label>
+      <label class="btn ghost">选择目录<input id="pick-dir" type="file" webkitdirectory directory multiple hidden></label>
+      <button id="do-upload" class="btn" disabled>开始上传</button>
+      <button id="clear-pick" class="btn ghost small" disabled>清空</button>
+    </div>
+    <div class="hint" id="pick-info">还没选文件</div>
+
+    <div class="panel hidden" id="job-panel">
+      <div class="job-head"><span id="job-status">处理中</span><span id="job-count"></span></div>
+      <div class="bar"><i id="job-bar"></i></div>
+      <div class="hint" id="job-current"></div>
+      <div id="job-result"></div>
+    </div>
+  </section>
+
+  <!-- 资料浏览 -->
+  <section class="view" id="view-library">
+    <div class="page-head">
+      <h2>资料浏览</h2>
+      <div class="hint">点任意一行进入文档，可以看原文、和它对话、翻历史对话。</div>
+    </div>
+    <div class="filters">
+      <input class="input" id="lib-q" placeholder="标题 / 文件名" style="min-width:160px">
+      <select id="lib-cat" class="input">
+        <option value="">全部分类</option>
+        <option value="paper">论文</option>
+        <option value="solution">方案/白皮书</option>
+        <option value="standard">标准规范</option>
+        <option value="other">其他</option>
+      </select>
+      <input class="input" id="lib-tag" placeholder="标签" style="width:120px">
+      <button class="btn small" id="lib-refresh">刷新</button>
+      <span class="hint" id="lib-count"></span>
+    </div>
+    <table class="docs">
+      <thead>
+        <tr>
+          <th>编号</th><th>中文名</th><th>英文名</th><th>分类</th><th>标签</th>
+          <th>语言</th><th>页数</th><th>译文</th><th>状态</th>
+        </tr>
+      </thead>
+      <tbody id="lib-body"></tbody>
+    </table>
+  </section>
+
+  <!-- 文档详情 -->
+  <section class="view" id="view-doc">
+    <div id="doc-head"></div>
+    <div class="tabs">
+      <button data-tab="text" class="active">原文</button>
+      <button data-tab="chat">和文档对话</button>
+      <button data-tab="history">历史对话</button>
+      <button data-tab="edit" style="margin-left:auto">编辑信息</button>
+    </div>
+    <div class="tab-body active" id="tab-text"><div id="doc-file"></div></div>
+    <div class="tab-body" id="tab-chat">
+      <div class="chat-toolbar">
+        <button class="btn ghost small" id="new-thread">新对话</button>
+        <span id="thread-label">未开始</span>
+      </div>
+      <div id="doc-log"></div>
+      <form class="composer" id="doc-form" style="border-radius:10px;border:1px solid var(--line)">
+        <textarea id="doc-input" rows="1" placeholder="就这份文档提问…"></textarea>
+        <button type="submit">发送</button>
+      </form>
+    </div>
+    <div class="tab-body" id="tab-history"><div id="thread-list"></div></div>
+    <div class="tab-body" id="tab-edit">
+      <div class="edit-grid">
+        <label>编号<input class="input" id="e-seq" disabled></label>
+        <label>分类<select class="input" id="e-cat">
+          <option value="paper">论文</option><option value="solution">方案/白皮书</option>
+          <option value="standard">标准规范</option><option value="other">其他</option>
+        </select></label>
+        <label>中文名<input class="input" id="e-zh"></label>
+        <label>英文名<input class="input" id="e-en"></label>
+        <label>标签（逗号分隔）<input class="input" id="e-tags"></label>
+      </div>
+      <button class="btn" id="e-save">保存</button>
+      <span class="hint" id="e-msg"></span>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const CATS = { paper: "论文", solution: "方案/白皮书", standard: "标准规范", other: "其他" };
+const STATUS = { ready: "已入库", processing: "处理中", failed: "失败" };
+
+const state = {
+  token: localStorage.getItem("pa_token") || "",
+  docId: null,
+  threadId: null,
+  files: [],
+  jobTimer: null,
+  objectUrl: null,
+};
+
+/* ---------------- 基础 ---------------- */
+function authHeaders() {
+  return state.token ? { Authorization: "Bearer " + state.token } : {};
+}
+function setToken(value) {
+  state.token = (value || "").trim();
+  localStorage.setItem("pa_token", state.token);
+}
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, authHeaders());
+  if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (!res.ok) {
+    let msg = await res.text();
+    try { msg = JSON.parse(msg).detail || msg; } catch (e) {}
+    throw new Error(String(msg).slice(0, 300));
+  }
+  return res.status === 204 ? null : res.json();
+}
+function esc(text) {
+  return String(text == null ? "" : text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function fmtNum(n) { return n == null ? "—" : String(n).padStart(4, "0"); }
+function fmtTime(iso) { return iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : ""; }
+function bubble(container, role, text, meta, cites) {
+  const el = document.createElement("div");
+  el.className = "msg " + (role === "user" ? "user" : "bot");
+  el.textContent = text;
+  if (meta) {
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = meta;
+    el.appendChild(m);
+  }
+  if (cites && cites.length) {
+    const c = document.createElement("div");
+    c.className = "cite";
+    c.textContent = cites.map((x) => `[${x.n}] ${x.heading || ""}${x.page ? " p." + x.page : ""}`).join("  ");
+    el.appendChild(c);
+  }
+  container.appendChild(el);
+  container.scrollTop = container.scrollHeight;
+  return el;
+}
+function autoGrow(el) {
+  el.addEventListener("input", () => {
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 140) + "px";
+  });
+}
+
+/* ---------------- 路由 ---------------- */
+const VIEWS = ["chat", "intake", "library", "doc"];
+function showView(name) {
+  VIEWS.forEach((v) => $("view-" + v).classList.toggle("active", v === name));
+  document.querySelectorAll("nav a").forEach((a) => {
+    a.classList.toggle("active", a.dataset.nav === name || (name === "doc" && a.dataset.nav === "library"));
+  });
+}
+function route() {
+  const hash = location.hash || "#/chat";
+  const parts = hash.replace(/^#\//, "").split("/");
+  const view = parts[0] || "chat";
+  if (view === "doc" && parts[1]) {
+    showView("doc");
+    loadDoc(decodeURIComponent(parts[1]));
+    return;
+  }
+  showView(view === "chat" || view === "intake" || view === "library" ? view : "chat");
+  if (view === "intake") renderIntake();
+  if (view === "library") renderLibrary();
+}
+window.addEventListener("hashchange", route);
+
+/* ---------------- 健康检查 ---------------- */
+async function health() {
+  try {
+    const r = await fetch("/health");
+    const d = await r.json();
+    $("health").className = "dot " + (d.ok ? "ok" : "bad");
+    $("health").title = JSON.stringify(d);
+  } catch (e) { $("health").className = "dot bad"; }
+}
+health();
+setInterval(health, 30000);
+
+/* ---------------- 对话页 ---------------- */
+let chatBound = false;
+function bindChat() {
+  if (chatBound) return;
+  chatBound = true;
+  const input = $("input");
+  autoGrow(input);
+  $("form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    bubble($("log"), "user", text);
+    input.value = "";
+    input.style.height = "auto";
+    $("send").disabled = true;
+    const pending = bubble($("log"), "bot", "…");
+    try {
+      const data = await api("/ask", {
+        method: "POST",
+        body: JSON.stringify({ text, session_id: localStorage.getItem("pa_session") || "main" }),
+      });
+      pending.remove();
+      bubble($("log"), "bot", data.answer,
+        `${data.route} · ${data.reason}${data.degraded ? " · 降级" : ""}`, data.citations);
+    } catch (err) {
+      pending.remove();
+      bubble($("log"), "bot", "出错了：" + err.message);
+    } finally {
+      $("send").disabled = false;
+      input.focus();
+    }
+  });
+}
+
+/* ---------------- 资料整理 ---------------- */
+function renderIntake() {
+  if (!$("pick-files").dataset.bound) {
+    $("pick-files").dataset.bound = "1";
+    $("pick-files").addEventListener("change", (e) => setPicked([...e.target.files]));
+    $("pick-dir").addEventListener("change", (e) => setPicked([...e.target.files]));
+    $("clear-pick").addEventListener("click", () => setPicked([]));
+    $("do-upload").addEventListener("click", upload);
+  }
+}
+function setPicked(files) {
+  state.files = files;
+  const bytes = files.reduce((n, f) => n + f.size, 0);
+  const dirs = new Set(files.map((f) => (f.webkitRelativePath || f.name).split("/")[0]));
+  $("pick-info").textContent = files.length
+    ? `已选 ${files.length} 个文件，共 ${(bytes / 1048576).toFixed(1)} MB${files[0].webkitRelativePath ? "，来自目录：" + dirs.size + " 个" : ""}`
+    : "还没选文件";
+  $("do-upload").disabled = files.length === 0;
+  $("clear-pick").disabled = files.length === 0;
+}
+async function upload() {
+  if (!state.files.length) return;
+  const form = new FormData();
+  const rels = [];
+  for (const f of state.files) {
+    const rel = f.webkitRelativePath || f.name;
+    rels.push(rel);
+    form.append("files", f, rel);
+  }
+  // 有些浏览器会把 multipart filename 里的目录剥掉，额外用 paths 兜底
+  form.append("paths", JSON.stringify(rels));
+  $("do-upload").disabled = true;
+  $("job-panel").classList.remove("hidden");
+  $("job-status").textContent = "上传中…";
+  $("job-count").textContent = "";
+  $("job-bar").style.width = "2%";
+  $("job-current").textContent = "";
+  $("job-result").innerHTML = "";
+  try {
+    const data = await api("/library/upload", { method: "POST", body: form });
+    $("job-status").textContent = "已接收，后台处理中";
+    $("job-count").textContent = `${data.files} 个文件`;
+    pollJob(data.job_id);
+  } catch (err) {
+    $("job-status").textContent = "上传失败";
+    $("job-result").innerHTML = `<div class="hint" style="color:var(--bad)">${esc(err.message)}</div>`;
+    $("do-upload").disabled = false;
+  }
+}
+function pollJob(jobId) {
+  clearInterval(state.jobTimer);
+  const tick = async () => {
+    try {
+      const job = await api(`/jobs/${jobId}`);
+      const p = job.progress || {};
+      const total = p.total || 0;
+      const done = p.done || 0;
+      $("job-count").textContent = total ? `${done} / ${total}` : "";
+      $("job-bar").style.width = total ? Math.max(2, (done / total) * 100) + "%" : "2%";
+      $("job-current").textContent = p.current ? "正在处理：" + p.current : "";
+      $("job-status").textContent = job.status === "queued" ? "排队中"
+        : job.status === "running" ? "处理中"
+        : job.status === "done" ? "完成" : "失败";
+
+      const r = job.result || {};
+      if (job.status === "done") {
+        clearInterval(state.jobTimer);
+        state.jobTimer = null;
+        $("job-bar").style.width = "100%";
+        let html = `<div class="hint" style="margin-top:8px">成功入库 ${r.done || 0} 份，跳过 ${r.skipped || 0} 份，失败 ${r.failed || 0} 份。</div>`;
+        (r.docs || []).forEach((d) => {
+          html += `<div class="res-doc">
+            <span class="num">#${fmtNum(d.seq)}</span>
+            <a href="#/doc/${encodeURIComponent(d.doc_id)}">${esc(d.title_zh || d.title_en || d.file)}</a>
+            <span class="tag">${CATS[d.category] || d.category}</span>
+            ${d.pair_id ? '<span class="tag">已配译文</span>' : ""}
+          </div>`;
+        });
+        (r.failed_items || []).forEach((f) => {
+          html += `<div class="res-doc"><span class="num">!</span><span>${esc(f.file)}</span>
+            <span class="hint" style="color:var(--bad)">${esc(f.error)}</span></div>`;
+        });
+        (r.skipped_items || []).forEach((s) => {
+          html += `<div class="res-doc"><span class="num">—</span><span>${esc(s.file)}</span>
+            <span class="hint">${esc(s.reason || "跳过")}</span></div>`;
+        });
+        html += `<div style="margin-top:10px"><a class="btn small" href="#/library">去资料浏览</a></div>`;
+        $("job-result").innerHTML = html;
+        setPicked([]);
+      } else if (job.status === "failed") {
+        clearInterval(state.jobTimer);
+        state.jobTimer = null;
+        $("job-result").innerHTML = `<div class="hint" style="color:var(--bad)">${esc(job.error || "失败")}</div>`;
+        $("do-upload").disabled = false;
+      }
+    } catch (err) {
+      clearInterval(state.jobTimer);
+      state.jobTimer = null;
+      $("job-result").innerHTML = `<div class="hint" style="color:var(--bad)">查询进度失败：${esc(err.message)}</div>`;
+    }
+  };
+  tick();
+  state.jobTimer = setInterval(tick, 2000);
+}
+
+/* ---------------- 资料浏览 ---------------- */
+let libBound = false;
+function renderLibrary() {
+  if (!libBound) {
+    libBound = true;
+    $("lib-refresh").addEventListener("click", loadLibrary);
+    let timer = null;
+    ["lib-q", "lib-cat", "lib-tag"].forEach((id) => {
+      $(id).addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(loadLibrary, 250); });
+      $(id).addEventListener("change", () => { clearTimeout(timer); timer = setTimeout(loadLibrary, 250); });
+    });
+  }
+  loadLibrary();
+}
+async function loadLibrary() {
+  const params = new URLSearchParams();
+  if ($("lib-q").value.trim()) params.set("q", $("lib-q").value.trim());
+  if ($("lib-cat").value) params.set("category", $("lib-cat").value);
+  if ($("lib-tag").value.trim()) params.set("tag", $("lib-tag").value.trim());
+  const body = $("lib-body");
+  body.innerHTML = `<tr><td colspan="9" class="empty">加载中…</td></tr>`;
+  try {
+    const data = await api("/library/docs?" + params.toString());
+    $("lib-count").textContent = `共 ${data.count} 份`;
+    if (!data.docs.length) {
+      body.innerHTML = `<tr><td colspan="9" class="empty">还没有资料。先去「资料整理」上传一批。</td></tr>`;
+      return;
+    }
+    body.innerHTML = data.docs.map((d) => `
+      <tr data-id="${esc(d.id)}">
+        <td class="num">#${fmtNum(d.seq)}</td>
+        <td><div class="t-main">${esc(d.title_zh || "—")}</div>
+            <div class="t-sub">${esc(d.original_name || "")}</div></td>
+        <td>${esc(d.title_en || "—")}</td>
+        <td>${esc(CATS[d.category] || d.category || "未分类")}</td>
+        <td>${(d.tags || []).slice(0, 4).map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</td>
+        <td>${esc(d.lang || "—")}</td>
+        <td>${d.pages == null ? "—" : d.pages}</td>
+        <td>${d.pair_id ? "有" : "—"}</td>
+        <td>${esc(STATUS[d.status] || d.status || "")}</td>
+      </tr>`).join("");
+    body.querySelectorAll("tr[data-id]").forEach((tr) => {
+      tr.addEventListener("click", () => { location.hash = "#/doc/" + encodeURIComponent(tr.dataset.id); });
+    });
+  } catch (err) {
+    body.innerHTML = `<tr><td colspan="9" class="empty" style="color:var(--bad)">${esc(err.message)}</td></tr>`;
+  }
+}
+
+/* ---------------- 文档详情 ---------------- */
+let docBound = false;
+function bindDoc() {
+  if (docBound) return;
+  docBound = true;
+  document.querySelectorAll(".tabs button").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+  $("new-thread").addEventListener("click", () => {
+    state.threadId = null;
+    $("doc-log").innerHTML = "";
+    $("thread-label").textContent = "新对话";
+    $("doc-input").focus();
+  });
+  const input = $("doc-input");
+  autoGrow(input);
+  $("doc-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const question = input.value.trim();
+    if (!question || !state.docId) return;
+    bubble($("doc-log"), "user", question);
+    input.value = "";
+    input.style.height = "auto";
+    const pending = bubble($("doc-log"), "bot", "…");
+    try {
+      const data = await api(`/library/docs/${encodeURIComponent(state.docId)}/chat`, {
+        method: "POST",
+        body: JSON.stringify({ question, thread_id: state.threadId }),
+      });
+      state.threadId = data.thread_id;
+      $("thread-label").textContent = "对话 #" + data.thread_id;
+      pending.remove();
+      bubble($("doc-log"), "bot", data.answer, "", data.citations);
+    } catch (err) {
+      pending.remove();
+      bubble($("doc-log"), "bot", "出错了：" + err.message);
+    }
+  });
+  $("e-save").addEventListener("click", saveDocEdits);
+}
+function switchTab(name) {
+  document.querySelectorAll(".tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".tab-body").forEach((t) => t.classList.remove("active"));
+  const tab = $("tab-" + name);
+  if (tab) tab.classList.add("active");
+  if (name === "history") loadThreads();
+}
+async function loadDoc(id) {
+  bindDoc();
+  state.docId = id;
+  state.threadId = null;
+  switchTab("text");
+  $("e-msg").textContent = "";
+  $("doc-head").innerHTML = '<div class="empty">加载中…</div>';
+  $("doc-log").innerHTML = "";
+  $("thread-label").textContent = "新对话";
+  try {
+    const d = await api("/library/docs/" + encodeURIComponent(id));
+    const tags = (d.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+    const analysis = d.analysis || {};
+    $("doc-head").innerHTML = `
+      <div class="doc-title">${esc(d.title_zh || d.title_en || d.title || d.original_name || "(无标题)")}</div>
+      ${d.title_en && d.title_zh ? `<div class="t-sub" style="margin-bottom:4px">${esc(d.title_en)}</div>` : ""}
+      <div class="doc-meta">
+        <span class="num">#${fmtNum(d.seq)}</span>
+        <span>${esc(CATS[d.category] || d.category || "未分类")}</span>
+        <span>${esc(d.lang || "?")}</span>
+        <span>${d.pages == null ? "?" : d.pages} 页</span>
+        <span>${d.pair_id ? "有对照译文" : "无译文"}</span>
+        <span>${esc(STATUS[d.status] || d.status || "")}</span>
+        <span>${esc(d.original_name || "")}</span>
+        <span>${fmtTime(d.created_at)}</span>
+      </div>
+      <div style="margin-bottom:10px">${tags}</div>
+      ${d.summary ? `<div class="doc-summary">${esc(d.summary)}</div>` : ""}
+      ${(analysis.key_points && analysis.key_points.length)
+        ? `<ul class="doc-summary">${analysis.key_points.map((k) => `<li>${esc(k)}</li>`).join("")}</ul>` : ""}
+    `;
+    $("e-seq").value = "#" + fmtNum(d.seq);
+    $("e-cat").value = d.category || "other";
+    $("e-zh").value = d.title_zh || "";
+    $("e-en").value = d.title_en || "";
+    $("e-tags").value = (d.tags || []).join(", ");
+    loadDocFile(d);
+    if (d.status === "failed" && analysis.error) {
+      $("doc-file").innerHTML = `<div class="hint" style="color:var(--bad)">入库失败：${esc(analysis.error)}</div>`;
+    }
+  } catch (err) {
+    $("doc-head").innerHTML = `<div class="empty" style="color:var(--bad)">${esc(err.message)}</div>`;
+  }
+}
+async function loadDocFile(doc) {
+  if (state.objectUrl) { URL.revokeObjectURL(state.objectUrl); state.objectUrl = null; }
+  const box = $("doc-file");
+  box.innerHTML = '<div class="hint">读取原文…</div>';
+  const isPdf = /\.pdf$/i.test(doc.path || "");
+  try {
+    if (isPdf) {
+      const res = await fetch(`/library/docs/${encodeURIComponent(doc.id)}/file`, { headers: authHeaders() });
+      if (!res.ok) throw new Error((await res.text()).slice(0, 200));
+      state.objectUrl = URL.createObjectURL(await res.blob());
+      box.innerHTML = `<iframe src="${state.objectUrl}" title="原文"></iframe>`;
+      return;
+    }
+    // docx / txt / md：后端解析成纯文本，浏览器直接显示
+    const data = await api(`/library/docs/${encodeURIComponent(doc.id)}/text`);
+    box.innerHTML = `<pre class="doc-text"></pre>`;
+    box.querySelector("pre").textContent = data.text || "(空文件)";
+  } catch (err) {
+    box.innerHTML = `<div class="hint" style="color:var(--bad)">原文打不开：${esc(err.message)}</div>`;
+  }
+}
+async function loadThreads() {
+  if (!state.docId) return;
+  const box = $("thread-list");
+  box.innerHTML = '<div class="hint">加载中…</div>';
+  try {
+    const data = await api(`/library/docs/${encodeURIComponent(state.docId)}/threads`);
+    if (!data.threads.length) {
+      box.innerHTML = '<div class="empty">这份文档还没有对话记录。</div>';
+      return;
+    }
+    box.innerHTML = data.threads.map((t) => `
+      <div class="thread" data-id="${t.id}">
+        <div>
+          <div class="t">${esc(t.title || "未命名对话")}</div>
+          <div class="m">${fmtTime(t.updated_at)} · ${t.messages} 条</div>
+        </div>
+        <button class="btn ghost small" data-del="${t.id}">删除</button>
+      </div>`).join("");
+    box.querySelectorAll(".thread").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.target.dataset.del) return;
+        openThread(Number(el.dataset.id));
+      });
+    });
+    box.querySelectorAll("[data-del]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!confirm("删除这条对话记录？")) return;
+        await api("/library/threads/" + btn.dataset.del, { method: "DELETE" });
+        loadThreads();
+      });
+    });
+  } catch (err) {
+    box.innerHTML = `<div class="empty" style="color:var(--bad)">${esc(err.message)}</div>`;
+  }
+}
+async function openThread(id) {
+  try {
+    const data = await api("/library/threads/" + id);
+    state.threadId = id;
+    $("thread-label").textContent = "对话 #" + id + " · " + fmtTime(data.thread.created_at);
+    const log = $("doc-log");
+    log.innerHTML = "";
+    data.messages.forEach((m) => bubble(log, m.role, m.content, "", m.citations));
+    switchTab("chat");
+  } catch (err) {
+    alert(err.message);
+  }
+}
+async function saveDocEdits() {
+  const tags = $("e-tags").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+  $("e-msg").textContent = "保存中…";
+  try {
+    await api("/library/docs/" + encodeURIComponent(state.docId), {
+      method: "PATCH",
+      body: JSON.stringify({
+        // 空串表示清空，null 表示"不改"；编辑表单每次都会提交全部字段
+        title_zh: $("e-zh").value.trim(),
+        title_en: $("e-en").value.trim(),
+        category: $("e-cat").value,
+        tags,
+      }),
+    });
+    $("e-msg").textContent = "已保存";
+    loadDoc(state.docId);
+  } catch (err) {
+    $("e-msg").textContent = "保存失败：" + err.message;
+  }
+}
+
+/* ---------------- 启动 ---------------- */
+const tokenEl = $("token");
+tokenEl.value = state.token;
+tokenEl.addEventListener("change", () => { setToken(tokenEl.value); route(); });
+
+bindChat();
+route();
+</script>
+</body>
+</html>

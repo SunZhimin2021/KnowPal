@@ -1,0 +1,20 @@
+# 统一换行：仓库里一律 LF，Windows 检出时也不把 .sh 变成 CRLF（否则拿到 Mac/Linux 上会跑不起来）
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.md    text eol=lf
+*.sql   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# 二进制
+*.pdf   binary
+*.png   binary
+*.jpg   binary
+*.zip   binary
+*.gz    binary

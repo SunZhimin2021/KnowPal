@@ -1,0 +1,60 @@
+# =====================================================================
+# KnowPal / 知伴  ——  仓库范围内绝对不能入库的东西
+# 这个仓库是公开的，以下任何一条漏进去都是事故。
+# =====================================================================
+
+# ---------- 密钥 / 凭据 ----------
+.ssh-install/
+.ssh-tmp/
+.ssh/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+known_hosts*
+
+# .env 一律不进，但保留模板
+.env
+.env.*
+!.env.example
+
+# ---------- 个人数据 / 画像 ----------
+# 画像是个人的：模板入库，真实的那份永远留在本机
+personal-agent/memory/profile.yaml
+personal-agent/memory/*.local.yaml
+
+# ---------- 本地资料与运行产物 ----------
+personal-agent/data/
+personal-agent/corpus/
+personal-agent/uploads/
+personal-agent/library/
+session-archive/
+*.tar.gz
+*.zip
+*.sql.gz
+
+# ---------- Python / 编辑器 ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+output/
+.pip/
+
+# ---------- 系统垃圾 ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 内部运维笔记（含内网地址、部署细节，不适合公开） ----------
+HANDOFF.md
+Mac部署记录.md
+
+# ---------- ������ʱ ----------
+.tmp/
+

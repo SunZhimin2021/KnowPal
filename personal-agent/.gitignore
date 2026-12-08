@@ -1,0 +1,13 @@
+.env
+data/
+corpus/
+uploads/
+library/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+
+# 画像是私人的：模板入库，真实内容留本机
+memory/profile.yaml
+memory/*.local.yaml

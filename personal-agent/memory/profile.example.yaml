@@ -1,0 +1,42 @@
+# 画像：你的 agent 对"你是谁"的全部认知。
+# 用法：复制成 profile.yaml 再改（bootstrap 会自动做这一步），改完下次请求就生效。
+# 规则：只有 source 为 explicit / confirmed 的条目，才会被当作强约束。
+# 跑 `python3 clients/cli.py profile --set ./profile.yaml` 可以整份替换。
+#
+# ⚠️ profile.yaml 已被 .gitignore 挡住，不会进仓库——这里是模板，别把真实信息写回这个文件。
+
+identity:
+  name: 你的名字
+  roles: [你的领域, 你的另一个领域]
+  timezone: Asia/Shanghai
+
+traits:
+  - id: t-001
+    claim: 偏好先给结论再给论证，讨厌铺垫
+    confidence: 0.9
+    source: explicit
+  - id: t-002
+    claim: 写材料默认用简体中文，专业术语保留英文原词
+    confidence: 0.9
+    source: explicit
+
+preferences:
+  format: 结论 → 要点 → 展开；能用表格就不用长段落
+  length: 默认简短，说"展开"才详细
+  avoid: 不要客套话，不要"希望对你有帮助"
+
+goals:
+  - id: g-01
+    text: 这里写你当前在推进的一件事
+    horizon: 2026-Q1
+    status: active
+
+red_lines:
+  - 未经确认不得对外发送任何材料
+  - 不得删除 corpus/ 下的原始文件
+  - 涉密内容只允许本地模型处理
+
+sensitive_tiers:
+  public: 可发外部模型
+  internal: 发外部模型前脱敏
+  sensitive: 仅本地模型

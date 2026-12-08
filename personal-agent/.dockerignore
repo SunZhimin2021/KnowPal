@@ -1,0 +1,9 @@
+.git
+.env
+data
+corpus
+memory
+__pycache__
+*.pyc
+.DS_Store
+.venv

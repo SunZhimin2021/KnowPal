@@ -1,0 +1,685 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import secrets
+import shutil
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, dsh, llm, memory, retrieval, router
+from . import library
+from .config import settings
+from .prompts import build_system, build_user_message
+
+log = logging.getLogger("api")
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
+    await db.connect()
+    settings.upload_temp_dir.mkdir(parents=True, exist_ok=True)
+    settings.docs_dir.mkdir(parents=True, exist_ok=True)
+    log.info(
+        "启动完成 local=%s embed=%s strong=%s dsh=%s",
+        settings.local_chat_model,
+        settings.local_embed_model,
+        settings.strong_ready,
+        settings.dsh_enabled,
+    )
+    try:
+        yield
+    finally:
+        await db.close()
+
+
+app = FastAPI(title="personal-agent", version="0.1.0", lifespan=lifespan)
+
+
+def require_token(
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_token: Annotated[str | None, Header()] = None,
+) -> None:
+    if not settings.api_token:
+        raise HTTPException(500, "服务端未设置 API_TOKEN")
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    elif x_api_token:
+        token = x_api_token.strip()
+    if not secrets.compare_digest(token, settings.api_token):
+        raise HTTPException(401, "token 无效")
+
+
+AUTH = [Depends(require_token)]
+
+
+class AskRequest(BaseModel):
+    text: str
+    session_id: str = "main"
+    client_id: str = "unknown"
+
+
+class AskResponse(BaseModel):
+    route: str
+    reason: str
+    answer: str
+    citations: list[dict] = []
+    degraded: bool = False
+
+
+class TaskRequest(BaseModel):
+    task: str
+    workspace: str = ""
+
+
+class DocChatRequest(BaseModel):
+    question: str
+    thread_id: int | None = None
+
+
+class DocPatch(BaseModel):
+    title_zh: str | None = None
+    title_en: str | None = None
+    category: str | None = None
+    summary: str | None = None
+    tags: list[str] | None = None
+
+
+DOC_CHAT_HINT = """
+
+## 本次任务
+用户正在读《{title}》这份文档，只针对它提问。
+- 只依据上面检索到的**这一份文档**的片段回答；文档里没有的，直接说"这份文档里没有提到"。
+- 引用时写成 `[n]`，需要定位就补页码 `[n] p.页码`。
+"""
+
+
+@app.get("/health")
+async def health() -> dict:
+    """不需要鉴权：给容器 healthcheck 和手机上的小圆点用。"""
+    out: dict = {
+        "ok": True,
+        "local_model": settings.local_chat_model,
+        "embed_model": settings.local_embed_model,
+        "strong_ready": settings.strong_ready,
+        "dsh": settings.dsh_enabled,
+    }
+    try:
+        async with db.pool().acquire() as conn:
+            await conn.fetchval("select 1")
+        out["db"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        out["db"] = f"error: {exc}"
+        out["ok"] = False
+    return out
+
+
+@app.post("/selftest", dependencies=AUTH)
+async def selftest() -> dict:
+    """部署后自检：分别验证 embedding 和聊天，返回耗时和维度。"""
+    out: dict = {}
+
+    started = time.perf_counter()
+    try:
+        vec = (await asyncio.to_thread(llm.embed, ["自检文本"]))[0]
+        out["embed"] = {
+            "ok": True,
+            "dim": len(vec),
+            "ms": round((time.perf_counter() - started) * 1000),
+        }
+    except Exception as exc:  # noqa: BLE001
+        out["embed"] = {"ok": False, "error": str(exc)}
+
+    started = time.perf_counter()
+    try:
+        sample = await asyncio.to_thread(
+            llm.chat, [{"role": "user", "content": "用一句话打个招呼"}], max_tokens=64
+        )
+        out["chat"] = {
+            "ok": True,
+            "sample": sample[:40],
+            "ms": round((time.perf_counter() - started) * 1000),
+        }
+    except Exception as exc:  # noqa: BLE001
+        out["chat"] = {"ok": False, "error": str(exc)}
+
+    out["ok"] = bool(out["embed"].get("ok")) and bool(out["chat"].get("ok"))
+    return out
+
+
+@app.post("/ask", response_model=AskResponse, dependencies=AUTH)
+async def ask(req: AskRequest) -> AskResponse:
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(400, "空的提问")
+
+    decision = router.decide(text, dsh_enabled=settings.dsh_enabled)
+    clean = router.strip_command(text)
+    history = await memory.recent_episodes(req.session_id, limit=6)
+    await memory.append_episode(req.session_id, "user", text, {"route": decision.route})
+
+    if decision.route == "do":
+        result = await dsh.run_task(clean, workspace="")
+        ok = bool(result.get("ok"))
+        answer = result.get("text") if ok else f"执行没有成功：{result.get('error', '未知错误')}"
+        answer = answer or "（任务完成，但没有输出）"
+        await memory.append_episode(req.session_id, "assistant", answer, {"route": "do"})
+        return AskResponse(route="do", reason=decision.reason, answer=answer, degraded=not ok)
+
+    try:
+        hits = await retrieval.search(clean)
+    except llm.LLMError as exc:
+        raise HTTPException(503, f"检索失败（检查 Jetson 上的 embedding 服务）：{exc}") from exc
+
+    context, citations = retrieval.build_context(hits)
+    profile_text = memory.render_profile(memory.load_profile())
+
+    messages = [{"role": "system", "content": build_system(profile_text, context)}]
+    messages += [{"role": item["role"], "content": item["content"]} for item in history]
+    messages.append({"role": "user", "content": build_user_message(clean, context)})
+
+    strong = decision.route == "deep"
+    degraded = False
+    reason = decision.reason
+    if strong and not settings.strong_ready:
+        strong = False
+        degraded = True
+        reason = decision.reason + "（未配置强模型，已降级本地）"
+
+    try:
+        answer = await asyncio.to_thread(llm.chat, messages, strong=strong)
+    except llm.LLMError as exc:
+        raise HTTPException(503, f"模型调用失败：{exc}") from exc
+
+    if not answer:
+        answer = "（模型返回了空内容，可能是上下文超长或模型异常）"
+
+    await memory.append_episode(
+        req.session_id, "assistant", answer,
+        {"route": decision.route, "citations": citations},
+    )
+    return AskResponse(
+        route=decision.route, reason=reason, answer=answer,
+        citations=citations, degraded=degraded,
+    )
+
+
+@app.post("/tasks", dependencies=AUTH)
+async def run_task(req: TaskRequest) -> dict:
+    if not req.task.strip():
+        raise HTTPException(400, "空任务")
+    return await dsh.run_task(req.task.strip(), workspace=req.workspace)
+
+
+@app.post("/files", dependencies=AUTH)
+async def upload(file: UploadFile = File(...), tier: str = Query("internal")) -> dict:
+    inbox = settings.corpus_dir / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    name = Path(file.filename or "upload.bin").name
+    target = inbox / name
+    with target.open("wb") as handle:
+        shutil.copyfileobj(file.file, handle)
+    payload = json.dumps({"path": str(target), "tier": tier}, ensure_ascii=False)
+    async with db.pool().acquire() as conn:
+        job_id = await conn.fetchval(
+            "insert into jobs (kind, payload) values ('ingest', $1::jsonb) returning id",
+            payload,
+        )
+    return {"job_id": job_id, "path": str(target), "size": target.stat().st_size}
+
+
+def _as_json(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
+@app.get("/jobs/{job_id}", dependencies=AUTH)
+async def job_status(job_id: int) -> dict:
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow("select * from jobs where id = $1", job_id)
+    if row is None:
+        raise HTTPException(404, "任务不存在")
+    data = dict(row)
+    data["payload"] = _as_json(data.get("payload"))
+    data["result"] = _as_json(data.get("result"))
+    data["progress"] = _as_json(data.get("progress"))
+    for key in ("created_at", "started_at", "finished_at"):
+        if data.get(key) is not None:
+            data[key] = data[key].isoformat()
+    return data
+
+
+@app.get("/documents", dependencies=AUTH)
+async def documents() -> dict:
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch(
+            """
+            select d.id, d.title, d.path, d.pages, d.tier, count(c.id) as chunks
+              from docs d
+              left join chunks c on c.doc_id = d.id
+             group by d.id, d.title, d.path, d.pages, d.tier
+             order by d.created_at desc
+            """
+        )
+    return {"documents": [dict(r) for r in rows]}
+
+
+@app.get("/profile", dependencies=AUTH)
+async def get_profile() -> dict:
+    path = memory.profile_path()
+    raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    return {"path": str(path), "raw": raw, "parsed": memory.load_profile()}
+
+
+@app.put("/profile", dependencies=AUTH)
+async def put_profile(payload: dict) -> dict:
+    raw = payload.get("raw")
+    if not isinstance(raw, str):
+        raise HTTPException(400, '请求体需要 {"raw": "<完整 YAML>"}')
+    try:
+        parsed = memory.save_profile_text(raw)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"YAML 解析失败：{exc}") from exc
+    return {"ok": True, "keys": sorted(parsed)}
+
+
+# ============ 资料库：整理 / 浏览 / 与文档对话 ============
+
+
+@app.post("/library/upload", dependencies=AUTH)
+async def library_upload(
+    files: list[UploadFile] = File(...),
+    paths: str = Form(""),
+) -> dict:
+    """接收文件或整个目录（浏览器传 webkitRelativePath 作为文件名）。
+
+    只负责落盘到临时目录 + 建后台任务，立刻返回；解析、分类、embedding 都在 worker 里做。
+    paths 是并行的相对路径 JSON 数组：有些浏览器会把 multipart 的 filename 里的目录剥掉，
+    这时用 paths 兜底，保证目录结构不丢。
+    """
+    if not files:
+        raise HTTPException(400, "没有收到文件")
+
+    hinted: list[str] = []
+    if paths.strip():
+        try:
+            parsed = json.loads(paths)
+            if isinstance(parsed, list):
+                hinted = [str(x) for x in parsed]
+        except ValueError:
+            hinted = []
+
+    batch_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+    root = settings.upload_temp_dir / batch_id
+    limit_bytes = settings.max_upload_mb * 1024 * 1024
+
+    def save_all() -> tuple[list[str], int]:
+        root.mkdir(parents=True, exist_ok=True)
+        saved: list[str] = []
+        total = 0
+        for index, item in enumerate(files):
+            hint = hinted[index] if index < len(hinted) else ""
+            rel = library.safe_relpath(hint or item.filename or "")
+            if not rel:
+                continue
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("wb") as out:
+                shutil.copyfileobj(item.file, out)
+            total += dest.stat().st_size
+            if total > limit_bytes:
+                raise ValueError(f"文件总量超过上限 {settings.max_upload_mb} MB")
+            saved.append(rel)
+        return saved, total
+
+    try:
+        saved, total = await asyncio.to_thread(save_all)
+    except ValueError as exc:
+        shutil.rmtree(root, ignore_errors=True)
+        raise HTTPException(413, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        shutil.rmtree(root, ignore_errors=True)
+        raise HTTPException(500, f"落盘失败：{exc}") from exc
+
+    if not saved:
+        shutil.rmtree(root, ignore_errors=True)
+        raise HTTPException(400, "没有可处理的文件")
+
+    payload = json.dumps(
+        {"batch_id": batch_id, "root": str(root), "files": saved}, ensure_ascii=False
+    )
+    async with db.pool().acquire() as conn:
+        job_id = await conn.fetchval(
+            "insert into jobs (kind, payload) values ('ingest_batch', $1::jsonb) returning id",
+            payload,
+        )
+    return {"batch_id": batch_id, "job_id": job_id, "files": len(saved), "bytes": total}
+
+
+@app.get("/library/docs", dependencies=AUTH)
+async def library_list(
+    q: str = "",
+    category: str = "",
+    tag: str = "",
+    status: str = "",
+    limit: int = 300,
+) -> dict:
+    where = ["true"]
+    args: list = []
+
+    def arg(value) -> str:
+        args.append(value)
+        return f"${len(args)}"
+
+    if q.strip():
+        like = arg(f"%{q.strip()}%")
+        where.append(
+            f"(coalesce(d.title_zh, '') ilike {like} or coalesce(d.title_en, '') ilike {like}"
+            f" or coalesce(d.title, '') ilike {like} or coalesce(d.original_name, '') ilike {like})"
+        )
+    if category.strip():
+        where.append(f"d.category = {arg(category.strip())}")
+    if tag.strip():
+        where.append(f"{arg(tag.strip())} = any(d.tags)")
+    if status.strip():
+        where.append(f"d.status = {arg(status.strip())}")
+
+    size = max(1, min(int(limit), 1000))
+    sql = f"""
+        select d.id, d.seq, d.category, d.title, d.title_zh, d.title_en, d.lang,
+               d.pages, d.summary, d.status, d.pair_id, d.tags, d.created_at,
+               d.original_name, d.size_bytes,
+               (select count(*) from chunks c where c.doc_id = d.id) as chunks
+          from docs d
+         where {' and '.join(where)}
+         order by d.seq desc nulls last
+         limit {size}
+    """
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch(sql, *args)
+
+    docs = []
+    for row in rows:
+        item = dict(row)
+        item["created_at"] = item["created_at"].isoformat() if item.get("created_at") else None
+        item["tags"] = list(item.get("tags") or [])
+        docs.append(item)
+    return {"docs": docs, "count": len(docs)}
+
+
+@app.get("/library/tags", dependencies=AUTH)
+async def library_tags() -> dict:
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch(
+            """
+            select tag, count(*) as n
+              from (select unnest(tags) as tag from docs) s
+             where tag <> ''
+             group by tag
+             order by n desc, tag
+             limit 100
+            """
+        )
+    return {"tags": [{"tag": r["tag"], "count": r["n"]} for r in rows]}
+
+
+@app.get("/library/docs/{doc_id}", dependencies=AUTH)
+async def library_detail(doc_id: str) -> dict:
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow("select * from docs where id = $1", doc_id)
+        if row is None:
+            raise HTTPException(404, "文档不存在")
+        threads = await conn.fetchval(
+            "select count(*) from doc_threads where doc_id = $1", doc_id
+        )
+    item = dict(row)
+    item["analysis"] = _as_json(item.get("analysis"))
+    item["tags"] = list(item.get("tags") or [])
+    for key in ("created_at", "updated_at"):
+        if item.get(key) is not None:
+            item[key] = item[key].isoformat()
+    item["threads"] = threads
+    item["exists"] = Path(item["path"]).exists()
+    return item
+
+
+@app.patch("/library/docs/{doc_id}", dependencies=AUTH)
+async def library_patch(doc_id: str, patch: DocPatch) -> dict:
+    if patch.category is not None and patch.category not in library.CATEGORY_KEYS:
+        raise HTTPException(400, f"category 只能是 {library.CATEGORY_KEYS}")
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            update docs
+               set title_zh = coalesce($2, title_zh),
+                   title_en = coalesce($3, title_en),
+                   category = coalesce($4, category),
+                   summary  = coalesce($5, summary),
+                   tags     = coalesce($6, tags),
+                   updated_at = now()
+             where id = $1
+            returning id, seq, category, title_zh, title_en, tags, summary
+            """,
+            doc_id,
+            patch.title_zh,
+            patch.title_en,
+            patch.category,
+            patch.summary,
+            patch.tags,
+        )
+    if row is None:
+        raise HTTPException(404, "文档不存在")
+    return {"ok": True, "doc": dict(row)}
+
+
+@app.get("/library/docs/{doc_id}/file", dependencies=AUTH)
+async def library_file(doc_id: str):
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow("select path, original_name from docs where id = $1", doc_id)
+    if row is None:
+        raise HTTPException(404, "文档不存在")
+
+    path = Path(row["path"]).resolve()
+    allowed = [settings.docs_dir.resolve(), settings.corpus_dir.resolve()]
+    if not any(path == base or base in path.parents for base in allowed):
+        raise HTTPException(403, "文件不在允许的目录内")
+    if not path.exists():
+        raise HTTPException(404, "文件已不在磁盘上（可能被手动移走了）")
+
+    media = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return FileResponse(str(path), media_type=media)
+
+
+@app.get("/library/docs/{doc_id}/text", dependencies=AUTH)
+async def library_text(doc_id: str) -> dict:
+    """给浏览器直接看的纯文本（docx / txt 用；PDF 走 /file 内嵌预览）。"""
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow("select path from docs where id = $1", doc_id)
+    if row is None:
+        raise HTTPException(404, "文档不存在")
+    path = Path(row["path"]).resolve()
+    allowed = [settings.docs_dir.resolve(), settings.corpus_dir.resolve()]
+    if not any(path == base or base in path.parents for base in allowed):
+        raise HTTPException(403, "文件不在允许的目录内")
+    if not path.exists():
+        raise HTTPException(404, "文件已不在磁盘上")
+
+    def extract() -> str:
+        from . import ingest
+
+        pages = ingest.read_pages(path)
+        return "\n\n".join(text for _, text in pages if text.strip())[:500_000]
+
+    try:
+        text = await asyncio.to_thread(extract)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(422, f"解析失败：{exc}") from exc
+    return {"text": text, "chars": len(text)}
+
+
+@app.get("/library/docs/{doc_id}/threads", dependencies=AUTH)
+async def library_threads(doc_id: str) -> dict:
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch(
+            """
+            select t.id, t.title, t.created_at, t.updated_at, count(m.id) as messages
+              from doc_threads t
+              left join doc_messages m on m.thread_id = t.id
+             where t.doc_id = $1
+             group by t.id
+             order by t.updated_at desc, t.id desc
+             limit 100
+            """,
+            doc_id,
+        )
+    return {
+        "threads": [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "messages": r["messages"],
+                "created_at": r["created_at"].isoformat(),
+                "updated_at": r["updated_at"].isoformat(),
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.get("/library/threads/{thread_id}", dependencies=AUTH)
+async def library_thread(thread_id: int) -> dict:
+    async with db.pool().acquire() as conn:
+        thread = await conn.fetchrow("select * from doc_threads where id = $1", thread_id)
+        if thread is None:
+            raise HTTPException(404, "对话不存在")
+        rows = await conn.fetch(
+            """
+            select id, role, content, citations, created_at
+              from doc_messages
+             where thread_id = $1
+             order by id
+            """,
+            thread_id,
+        )
+    return {
+        "thread": {
+            "id": thread["id"],
+            "doc_id": thread["doc_id"],
+            "title": thread["title"],
+            "created_at": thread["created_at"].isoformat(),
+        },
+        "messages": [
+            {
+                "id": r["id"],
+                "role": r["role"],
+                "content": r["content"],
+                "citations": _as_json(r["citations"]) or [],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.delete("/library/threads/{thread_id}", dependencies=AUTH)
+async def library_thread_delete(thread_id: int) -> dict:
+    async with db.pool().acquire() as conn:
+        deleted = await conn.fetchval(
+            "delete from doc_threads where id = $1 returning id", thread_id
+        )
+    if deleted is None:
+        raise HTTPException(404, "对话不存在")
+    return {"ok": True}
+
+
+@app.post("/library/docs/{doc_id}/chat", dependencies=AUTH)
+async def library_chat(doc_id: str, req: DocChatRequest) -> dict:
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(400, "空的提问")
+
+    async with db.pool().acquire() as conn:
+        doc = await conn.fetchrow(
+            "select id, title, title_zh, title_en from docs where id = $1", doc_id
+        )
+    if doc is None:
+        raise HTTPException(404, "文档不存在")
+    label = doc["title_zh"] or doc["title_en"] or doc["title"] or "这份文档"
+
+    thread_id = req.thread_id
+    if thread_id is None:
+        async with db.pool().acquire() as conn:
+            thread_id = await conn.fetchval(
+                "insert into doc_threads (doc_id, title) values ($1, $2) returning id",
+                doc_id,
+                question[:40],
+            )
+    else:
+        async with db.pool().acquire() as conn:
+            owner = await conn.fetchval("select doc_id from doc_threads where id = $1", thread_id)
+        if owner != doc_id:
+            raise HTTPException(404, "对话不存在或不属于这份文档")
+
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch(
+            "select role, content from doc_messages where thread_id = $1 order by id desc limit 6",
+            thread_id,
+        )
+    history = [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+    hits = await retrieval.search(question, k=12, doc_id=doc_id)
+    # 单文档问答放宽阈值：库里只有这一份，没必要用全局的 0.5 卡掉相关片段
+    context, citations = retrieval.build_context(hits, limit=6, min_score=0.15)
+    profile_text = memory.render_profile(memory.load_profile())
+    system = build_system(profile_text, context) + DOC_CHAT_HINT.replace("{title}", label)
+    messages = [{"role": "system", "content": system}, *history]
+    messages.append({"role": "user", "content": build_user_message(question, context)})
+
+    try:
+        answer = await asyncio.to_thread(llm.chat, messages)
+    except llm.LLMError as exc:
+        raise HTTPException(503, f"模型调用失败：{exc}") from exc
+    if not answer:
+        answer = "（模型返回了空内容，可能上下文超长）"
+
+    async with db.pool().acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "insert into doc_messages (thread_id, role, content) values ($1, 'user', $2)",
+                thread_id,
+                question,
+            )
+            await conn.execute(
+                """
+                insert into doc_messages (thread_id, role, content, citations)
+                values ($1, 'assistant', $2, $3::jsonb)
+                """,
+                thread_id,
+                answer,
+                json.dumps(citations, ensure_ascii=False),
+            )
+            await conn.execute("update doc_threads set updated_at = now() where id = $1", thread_id)
+
+    return {"thread_id": thread_id, "doc_id": doc_id, "answer": answer, "citations": citations}
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
