@@ -11,8 +11,14 @@
   * { box-sizing: border-box; }
   html, body { margin:0; height:100%; }
   body { background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;
-         display:grid; grid-template-columns:190px 1fr; grid-template-rows:auto 1fr; height:100dvh; overflow:hidden; }
+         display:grid; grid-template-columns:190px 1fr; grid-template-rows:auto auto 1fr; height:100dvh; overflow:hidden; }
   header { grid-column:1 / -1; padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; background:var(--card); }
+  /* 没填 / 填错 API_TOKEN 时的提示条。放 header 下面单独一行，不挤布局。 */
+  #banner { display:none; grid-column:1 / -1; align-items:center; gap:8px; padding:8px 14px; font-size:12.5px; line-height:1.5;
+            background:#fff7ed; color:#9a3412; border-bottom:1px solid #fed7aa; }
+  #banner.show { display:flex; }
+  #banner code { background:rgba(0,0,0,.07); padding:1px 5px; border-radius:4px; font:12px ui-monospace,monospace; }
+  @media (prefers-color-scheme: dark) { #banner { background:#2a1c07; color:#fbbf24; border-bottom-color:#4a3410; } }
   header b { font-weight:600; }
   header .spacer { flex:1; }
   nav { border-right:1px solid var(--line); background:var(--card); padding:10px 8px; display:flex; flex-direction:column; gap:4px; overflow-y:auto; }
@@ -34,6 +40,8 @@
   .btn.small { padding:5px 10px; font-size:12.5px; }
   .input, select, textarea { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:9px; padding:8px 10px; font:inherit; font-size:14px; }
   input.token { border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:8px; padding:6px 8px; font:12px/1.4 ui-monospace,monospace; width:160px; }
+  input.token.need { border-color:var(--bad); box-shadow:0 0 0 3px rgba(220,38,38,.15); }
+  #tok-state { font-size:11.5px; color:var(--muted); }
   .dot { width:8px; height:8px; border-radius:50%; background:#9ca3af; flex:none; }
   .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); }
 
@@ -108,8 +116,13 @@
   <span class="dot" id="health"></span>
   <b>个人助理</b>
   <span class="spacer"></span>
+  <span id="tok-state"></span>
   <input class="token" id="token" placeholder="API_TOKEN" autocomplete="off">
 </header>
+
+<div id="banner">
+  <span id="banner-text"></span>
+</div>
 
 <nav>
   <a href="#/chat" data-nav="chat">对话</a>
@@ -241,6 +254,42 @@ function setToken(value) {
   state.token = (value || "").trim();
   localStorage.setItem("pa_token", state.token);
 }
+/* token 没填或填错时，所有接口都只回一句 401「token 无效」，
+   但这句话不告诉你去哪改，表现就是"上传失败"。这里把它变成可操作的提示。 */
+function showBanner(text) {
+  $("banner-text").textContent = text;
+  $("banner").classList.add("show");
+}
+function hideBanner() { $("banner").classList.remove("show"); }
+function needToken(msg) {
+  showBanner(msg);
+  $("token").classList.add("need");
+}
+async function checkToken() {
+  const st = $("tok-state");
+  $("token").classList.remove("need");
+  if (!state.token) {
+    st.textContent = "";
+    needToken("还没填 API_TOKEN。在 Mac 终端执行 grep '^API_TOKEN=' ~/apps/personal-agent/.env ，把等号后面那段（48 位）粘到右上角输入框。");
+    return;
+  }
+  try {
+    await api("/library/docs?limit=1", { probe: true });
+    hideBanner();
+    st.textContent = "✓ 已认证";
+    st.style.color = "var(--ok)";
+  } catch (err) {
+    if (err.status === 401) {
+      st.textContent = "✗ token 不对";
+      st.style.color = "var(--bad)";
+      needToken("API_TOKEN 不对。确认粘的是 .env 里 API_TOKEN= 后面那一整段，改完按回车。");
+    } else {
+      st.textContent = "? 服务异常";
+      st.style.color = "var(--muted)";
+      hideBanner();
+    }
+  }
+}
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {}, authHeaders());
   if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
@@ -248,7 +297,14 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     let msg = await res.text();
     try { msg = JSON.parse(msg).detail || msg; } catch (e) {}
-    throw new Error(String(msg).slice(0, 300));
+    const err = new Error(String(msg).slice(0, 300));
+    err.status = res.status;
+    if (res.status === 401 && !opts.probe) {
+      $("tok-state").textContent = "✗ token 不对";
+      $("tok-state").style.color = "var(--bad)";
+      needToken("token 无效或没填。把 .env 里 API_TOKEN 的值粘到右上角输入框，回车即生效。");
+    }
+    throw err;
   }
   return res.status === 204 ? null : res.json();
 }
@@ -690,11 +746,23 @@ async function saveDocEdits() {
 }
 
 /* ---------------- 启动 ---------------- */
+/* 也支持 http://<host>:8080/?token=xxx 直接带过来，用完从地址栏抹掉 */
+const urlToken = new URLSearchParams(location.search).get("token");
+if (urlToken) {
+  setToken(urlToken);
+  history.replaceState(null, "", location.pathname + location.hash);
+}
+
 const tokenEl = $("token");
 tokenEl.value = state.token;
-tokenEl.addEventListener("change", () => { setToken(tokenEl.value); route(); });
+tokenEl.addEventListener("change", async () => {
+  setToken(tokenEl.value);
+  await checkToken();
+  route();
+});
 
 bindChat();
+checkToken();
 route();
 </script>
 </body>
