@@ -54,6 +54,26 @@ class Settings:
     dsh_bridge_token: str
     dsh_default_workspace: str
 
+    voice_asr_url: str
+    voice_asr_timeout: float
+
+    # 工具调用（function calling）
+    tools_enabled: bool
+    tool_max_steps: int
+    tool_timeout: float
+    tool_max_output: int
+    tool_timezone: str
+
+    # MCP 客户端
+    mcp_enabled: bool
+    mcp_config: Path
+
+    # 技能（按需加载的操作手册）
+    skills_enabled: bool
+    skills_dir: Path
+    skills_allow_exec: bool
+    skills_max_in_prompt: int
+
     @classmethod
     def load(cls) -> "Settings":
         return cls(
@@ -87,6 +107,29 @@ class Settings:
             ).rstrip("/"),
             dsh_bridge_token=_s("DSH_BRIDGE_TOKEN"),
             dsh_default_workspace=_s("DSH_DEFAULT_WORKSPACE"),
+            # 语音识别服务跑在宿主机（Apple 芯片上才有意义），容器通过 host.docker.internal 找它。
+            # 留空 = 语音功能关闭，/voice/asr 回 503。
+            voice_asr_url=_s("VOICE_ASR_URL").rstrip("/"),
+            voice_asr_timeout=float(_s("VOICE_ASR_TIMEOUT", "120")),
+            # 工具：开着才带 tools 字段。关掉就等于回到"纯检索 + 问答"，一行环境变量的事
+            tools_enabled=_b("TOOLS_ENABLED", True),
+            # 一轮问答最多允许几次"模型要工具 → 执行 → 再问"。给太大，小模型会一直要工具；
+            # 给太小，技能流程（加载手册 → 查资料 → 回答）会被截断
+            tool_max_steps=_i("TOOL_MAX_STEPS", 5),
+            tool_timeout=float(_s("TOOL_TIMEOUT", "30")),
+            # 工具结果回填给模型的字符上限。太长会挤掉正文上下文
+            tool_max_output=_i("TOOL_MAX_OUTPUT", 4000),
+            tool_timezone=_s("TOOL_TIMEZONE", "Asia/Shanghai"),
+            # MCP：默认开启，但配置文件里没有启用的服务器就等于没开，不产生任何开销
+            mcp_enabled=_b("MCP_ENABLED", True),
+            mcp_config=Path(_s("MCP_CONFIG", "/data/mcp/mcp_servers.json")),
+            # 技能：系统提示里只放名字+说明，正文靠 use_skill 按需拉
+            skills_enabled=_b("SKILLS_ENABLED", True),
+            skills_dir=Path(_s("SKILLS_DIR", "/data/skills")),
+            # 跑技能自带脚本 = 允许上传的技能在容器里执行任意命令，默认关
+            skills_allow_exec=_b("SKILLS_ALLOW_EXEC", False),
+            # 提示词里最多列多少个技能，防止装太多把上下文占满
+            skills_max_in_prompt=_i("SKILLS_MAX_IN_PROMPT", 30),
         )
 
     @property

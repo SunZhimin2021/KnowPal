@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "python",
+      "args": ["/app/mcp/example_server.py"],
+      "enabled": false,
+      "timeout": 20,
+      "note": "自带的示例服务器（验证链路用）。改成 enabled: true，再 POST /mcp/reload，工具页就能看到 add / echo / server_time"
+    },
+    "mac-host": {
+      "url": "http://host.docker.internal:8097/mcp",
+      "enabled": false,
+      "timeout": 30,
+      "note": "示例：跑在 Mac 宿主机上的 HTTP 型 MCP 服务器；容器里用 host.docker.internal 访问宿主机"
+    },
+    "uvx-fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"],
+      "enabled": false,
+      "timeout": 60,
+      "note": "示例：用 uvx 直接跑现成的 Python MCP 服务器（镜像里已装 uv）。首次启动从 PyPI 下载，之后走缓存"
+    }
+  }
+}

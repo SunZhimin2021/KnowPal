@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>语音助理</title>
+<style>
+  :root { --bg:#0b0f17; --card:#151b26; --fg:#e5e7eb; --muted:#9ca3af; --line:#26303d;
+          --accent:#3b82f6; --ok:#34d399; --bad:#f87171; --warn:#f59e0b; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;
+         display:flex; flex-direction:column; overflow:hidden; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line);
+           font-size:13px; color:var(--muted); flex:0 0 auto; }
+  header .dot { width:8px; height:8px; border-radius:99px; background:var(--muted); }
+  header .dot.on { background:var(--ok); }
+  header .dot.bad { background:var(--bad); }
+  header .grow { flex:1; }
+  header select { background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:7px;
+                   padding:4px 6px; font:inherit; font-size:12px; max-width:220px; }
+
+  #stage { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:22px; padding:16px; min-height:0; }
+
+  #mic { width:150px; height:150px; border-radius:50%; border:2px solid var(--line); background:var(--card);
+         color:var(--fg); font-size:15px; cursor:pointer; display:flex; flex-direction:column;
+         align-items:center; justify-content:center; gap:6px; transition:.15s; user-select:none; flex:0 0 auto; }
+  #mic:hover { border-color:var(--accent); }
+  #mic.rec { background:#7f1d1d; border-color:var(--bad); box-shadow:0 0 0 12px rgba(248,113,113,.12); }
+  #mic.think { border-color:var(--accent); box-shadow:0 0 0 12px rgba(59,130,246,.12); }
+  #mic svg { width:34px; height:34px; }
+  #mic small { font-size:11px; color:var(--muted); }
+
+  #level { width:200px; height:5px; background:var(--card); border-radius:99px; overflow:hidden; flex:0 0 auto; }
+  #level i { display:block; height:100%; width:0%; background:var(--accent); transition:width .06s linear; }
+
+  #log { width:min(760px, 100%); flex:1 1 auto; min-height:0; overflow-y:auto; display:flex;
+         flex-direction:column; gap:14px; padding:4px 4px 12px; }
+  .turn { display:flex; flex-direction:column; gap:4px; }
+  .who { font-size:11.5px; color:var(--muted); letter-spacing:.04em; }
+  .bubble { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 13px;
+            white-space:pre-wrap; word-break:break-word; }
+  .me .bubble { border-color:#1e3a8a; }
+  .you .bubble { border-color:#14532d; }
+  .meta { font-size:11px; color:var(--muted); }
+  .err { color:var(--bad); border-color:#7f1d1d !important; }
+
+  footer { flex:0 0 auto; padding:8px 16px 12px; font-size:12px; color:var(--muted); text-align:center; }
+  kbd { background:var(--card); border:1px solid var(--line); border-bottom-width:2px; border-radius:5px;
+        padding:0 5px; font:inherit; font-size:11px; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="dot" id="dot"></span>
+  <span id="status">正在初始化…</span>
+  <span class="grow"></span>
+  <label>麦克风 <select id="dev"></select></label>
+  <label>声音 <select id="voice"></select></label>
+</header>
+
+<div id="stage">
+  <button id="mic" title="点一下开始说话，说完自动发送">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+      <rect x="9" y="2.5" width="6" height="11" rx="3"></rect>
+      <path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7"></path>
+    </svg>
+    <span id="mic-label">说话</span>
+    <small id="mic-sub">点一下</small>
+  </button>
+  <div id="level"><i id="level-bar"></i></div>
+  <div id="log"></div>
+</div>
+
+<footer>
+  <kbd>空格</kbd> 按住说话 · <kbd>Esc</kbd> 停止朗读 · 说话结束后停顿 1 秒自动发送
+</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const TOKEN = localStorage.getItem("pa_token") || "";
+const SESSION = "voice";
+
+function authHeaders() {
+  return TOKEN ? { Authorization: "Bearer " + TOKEN } : {};
+}
+
+/* 自检上报：带 ?autotest=1 或 ?dbg=1 时，把每一步状态打到服务端日志，
+   这样没人盯着屏幕也能知道卡在哪一步。正常使用完全不触发。 */
+const DBG = /[?&](autotest|dbg)=/.test(location.search);
+function dbg(msg) {
+  if (!DBG) return;
+  fetch("/voice/debug?msg=" + encodeURIComponent(msg), { headers: authHeaders() }).catch(() => {});
+}
+
+const S = {
+  state: "idle",          // idle | rec | asr | ask | speak
+  stream: null,
+  ctx: null,
+  node: null,
+  source: null,
+  chunks: [],
+  rate: 16000,
+  startedAt: 0,
+  speechSeen: false,
+  silenceMs: 0,
+  holding: false,
+  deviceId: localStorage.getItem("pa_mic") || "",
+  voiceName: localStorage.getItem("pa_voice") || "",
+};
+
+/* ---------------- 基础 ---------------- */
+function setStatus(text, tone) {
+  $("status").textContent = text;
+  $("dot").className = "dot" + (tone ? " " + tone : "");
+}
+function setState(next, label, sub) {
+  S.state = next;
+  const b = $("mic");
+  b.classList.toggle("rec", next === "rec");
+  b.classList.toggle("think", next === "asr" || next === "ask");
+  $("mic-label").textContent = label || "说话";
+  $("mic-sub").textContent = sub || "";
+}
+function addTurn(who, text, meta, isErr) {
+  const wrap = document.createElement("div");
+  wrap.className = "turn " + who;
+  const tag = document.createElement("div");
+  tag.className = "who";
+  tag.textContent = who === "me" ? "你" : "助理";
+  const bubble = document.createElement("div");
+  bubble.className = "bubble" + (isErr ? " err" : "");
+  bubble.textContent = text;
+  wrap.append(tag, bubble);
+  if (meta) {
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = meta;
+    wrap.append(m);
+  }
+  $("log").append(wrap);
+  $("log").scrollTop = $("log").scrollHeight;
+  return bubble;
+}
+
+/* ---------------- 设备与音色 ---------------- */
+async function listDevices() {
+  const all = await navigator.mediaDevices.enumerateDevices();
+  const inputs = all.filter((d) => d.kind === "audioinput");
+  const sel = $("dev");
+  sel.innerHTML = "";
+  inputs.forEach((d) => {
+    const o = document.createElement("option");
+    o.value = d.deviceId;
+    o.textContent = d.label || `麦克风 ${sel.length + 1}`;
+    sel.append(o);
+  });
+  // 优先 Jabra：这台机器插的就是它
+  const jabra = inputs.find((d) => /jabra|speak|510/i.test(d.label || ""));
+  const want = S.deviceId || (jabra ? jabra.deviceId : "");
+  if (want && inputs.some((d) => d.deviceId === want)) sel.value = want;
+  S.deviceId = sel.value;
+  return inputs;
+}
+
+/* 音色以宿主机 `say -v '?'` 为准，浏览器自己的音色只当退路：
+   kiosk 里浏览器能不能拿到系统音色是不确定的，而机器上装了哪些声音是确定的。 */
+let VOICES = [];
+async function listVoices() {
+  const sel = $("voice");
+  let list = [];
+  try {
+    const r = await fetch("/voice/voices", { headers: authHeaders() });
+    const d = await r.json();
+    list = d.voices || [];
+  } catch (e) { /* 退到浏览器音色 */ }
+  if (!list.length) {
+    const sys = (window.speechSynthesis && speechSynthesis.getVoices()) || [];
+    list = sys.map((v) => ({ name: v.name, lang: v.lang, browser: true }));
+  }
+
+  const zh = list.filter((v) => /^zh/i.test(v.lang || ""));
+  VOICES = zh.length ? zh : list;
+  sel.innerHTML = "";
+  if (!VOICES.length) {
+    const o = document.createElement("option");
+    o.textContent = "（这台机器没有中文音色）";
+    sel.append(o);
+    return;
+  }
+  VOICES.forEach((v) => {
+    const o = document.createElement("option");
+    o.value = v.name;
+    o.textContent = `${v.name} · ${v.lang}`;
+    sel.append(o);
+  });
+  const prefer = ["Tingting", "婷婷", "Meijia", "美佳", "Sinji", "Li-mu"];
+  const pick = S.voiceName && VOICES.some((v) => v.name === S.voiceName)
+    ? S.voiceName
+    : (VOICES.find((v) => prefer.some((p) => (v.name || "").includes(p))) || VOICES[0]).name;
+  sel.value = pick;
+  S.voiceName = pick;
+}
+
+/* ---------------- 录音 ---------------- */
+async function startRec() {
+  if (S.state === "rec" || S.state === "asr" || S.state === "ask") return;
+  if (S.state === "speak") stopSpeaking();
+  dbg("startRec: state=" + S.state + " hasStream=" + !!S.stream + " device=" + (S.deviceId || "default"));
+  try {
+    if (!S.stream) {
+      S.stream = await withTimeout(
+        navigator.mediaDevices.getUserMedia({
+          audio: Object.assign(
+            // 浏览器降噪会削掉 sh/ch 这类高频擦音，对识别是负作用；
+            // Jabra 自己有硬件降噪，且我们是半双工，不需要浏览器回声消除。
+            { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+            S.deviceId ? { deviceId: { exact: S.deviceId } } : {}
+          ),
+        }),
+        8000
+      );
+      dbg("getUserMedia ok");
+    }
+  } catch (err) {
+    dbg("getUserMedia 失败：" + err.name + " " + err.message);
+    const waiting = /超时/.test(err.message);
+    addTurn(
+      "you",
+      waiting
+        ? "浏览器还没拿到麦克风。看 Mac 屏幕上有没有「Google Chrome 想使用麦克风」的对话框，点允许；"
+          + "没有就打开 系统设置 → 隐私与安全性 → 麦克风，把 Chrome 勾上，然后刷新本页。"
+        : "拿不到麦克风：" + err.message,
+      "",
+      true
+    );
+    setStatus(waiting ? "等麦克风授权" : "麦克风不可用", "warn");
+    return;
+  }
+
+  S.ctx = S.ctx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  if (S.ctx.state === "suspended") {
+    // 没有用户手势时 resume() 可能一直不 resolve，不能在这里死等
+    await withTimeout(S.ctx.resume(), 3000).catch(() => {});
+  }
+  dbg("AudioContext state=" + S.ctx.state + " rate=" + S.ctx.sampleRate);
+  S.rate = S.ctx.sampleRate;
+
+  S.source = S.ctx.createMediaStreamSource(S.stream);
+  S.node = S.ctx.createScriptProcessor(4096, 1, 1);
+  S.chunks = [];
+  S.startedAt = performance.now();
+  S.speechSeen = false;
+  S.silenceMs = 0;
+
+  S.node.onaudioprocess = (ev) => {
+    const data = ev.inputBuffer.getChannelData(0);
+    S.chunks.push(new Float32Array(data));
+    const rms = Math.sqrt(data.reduce((a, v) => a + v * v, 0) / data.length);
+    $("level-bar").style.width = Math.min(100, rms * 700) + "%";
+    if (rms > 0.015) { S.speechSeen = true; S.silenceMs = 0; }
+    else if (S.speechSeen) { S.silenceMs += (data.length / S.rate) * 1000; }
+    // 说完停顿 1 秒自动收尾；按住的模式下松手才算结束
+    if (!S.holding && S.speechSeen && S.silenceMs > 1000) finishRec();
+    if (performance.now() - S.startedAt > 30000) finishRec();
+  };
+  S.source.connect(S.node);
+  S.node.connect(S.ctx.destination);
+
+  setState("rec", "在听…", "说完可停");
+  setStatus("录音中");
+  dbg("录音开始");
+}
+
+function encodeWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, samples.length * 2, true);
+  let o = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    o += 2;
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+async function finishRec() {
+  if (S.state !== "rec") return;
+  if (S.node) {
+    try { S.source.disconnect(); S.node.disconnect(); } catch (e) {}
+    S.node.onaudioprocess = null;
+    S.node = null;
+  }
+  $("level-bar").style.width = "0%";
+
+  const total = S.chunks.reduce((a, c) => a + c.length, 0);
+  const seconds = total / S.rate;
+  const merged = new Float32Array(total);
+  let off = 0;
+  let peak = 0;
+  for (const c of S.chunks) {
+    merged.set(c, off);
+    off += c.length;
+    for (let i = 0; i < c.length; i++) {
+      const a = c[i] < 0 ? -c[i] : c[i];
+      if (a > peak) peak = a;
+    }
+  }
+  // 峰值是判断"麦克风有没有真收到声音"的关键：录音时长正常但峰值≈0，
+  // 说明设备通了但没声音进来（静音键、权限、选错设备）。
+  dbg("录音结束：" + seconds.toFixed(2) + "s 采样率=" + S.rate + " 峰值=" + peak.toFixed(3));
+  if (seconds < 0.4) {
+    setState("idle", "说话", "点一下");
+    setStatus("太短了，再说一次");
+    S.chunks = [];
+    return;
+  }
+  S.chunks = [];
+  const wav = encodeWav(merged, S.rate);
+
+  setState("asr", "识别中", `${seconds.toFixed(1)}s`);
+  setStatus("正在转文字…");
+
+  const t0 = performance.now();
+  let text = "";
+  try {
+    const res = await fetch("/voice/asr", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "audio/wav" }, authHeaders()),
+      body: wav,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+    text = (data.text || "").trim();
+    dbg("asr 返回：" + (text || "(空)") + " 用时 " + Math.round(performance.now() - t0) + "ms");
+    if (!text) {
+      setState("idle", "说话", "点一下");
+      setStatus(`没听清（${Math.round(performance.now() - t0)}ms）`);
+      return;
+    }
+    addTurn("me", text, `识别 ${Math.round(performance.now() - t0)}ms · ${data.seconds || seconds}s 音频`);
+  } catch (err) {
+    addTurn("you", "识别失败：" + err.message, "", true);
+    setState("idle", "说话", "点一下");
+    setStatus("识别失败", "bad");
+    return;
+  }
+
+  await ask(text);
+}
+
+async function ask(text) {
+  setState("ask", "思考中", "");
+  setStatus("正在回答…");
+  const t0 = performance.now();
+  try {
+    const res = await fetch("/ask", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({ text, session_id: SESSION }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const ms = Math.round(performance.now() - t0);
+    const bubble = addTurn("you", data.answer || "（空回答）", `${data.route} · ${ms}ms${data.citations && data.citations.length ? ` · ${data.citations.length} 处引用` : ""}`);
+    setStatus(`回答用时 ${ms}ms`, "on");
+    speak(data.answer || "");
+  } catch (err) {
+    addTurn("you", "回答失败：" + err.message, "", true);
+    setState("idle", "说话", "点一下");
+    setStatus("回答失败", "bad");
+  }
+}
+
+/* ---------------- 朗读 ---------------- */
+const audioEl = new Audio();
+let audioUrl = null;
+audioEl.onended = () => { if (S.state === "speak") setState("idle", "说话", "点一下"); };
+audioEl.onerror = () => { if (S.state === "speak") setState("idle", "说话", "点一下"); };
+
+/* 念之前把 markdown 里那些符号去掉，否则会听到"星号星号" */
+function cleanForSpeech(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, "。")
+    .replace(/[#*_`>]/g, "")
+    .replace(/\[(\d+)\]/g, "")
+    .replace(/\n{2,}/g, "。")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function playText(text) {
+  const res = await fetch("/voice/tts", {
+    method: "POST",
+    headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+    body: JSON.stringify({ text: text.slice(0, 1500), voice: S.voiceName }),
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try { detail = (await res.json()).detail || detail; } catch (e) {}
+    throw new Error(detail);
+  }
+  const blob = await res.blob();
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = URL.createObjectURL(blob);
+  audioEl.src = audioUrl;
+  await audioEl.play();
+}
+
+/* 退路：服务端的 say 不可用时，用浏览器自带的语音合成 */
+function speakBrowser(text) {
+  if (!window.speechSynthesis) { setState("idle", "说话", "点一下"); return; }
+  const u = new SpeechSynthesisUtterance(text.slice(0, 1200));
+  const v = speechSynthesis.getVoices().find((x) => x.name === S.voiceName);
+  if (v) u.voice = v;
+  u.lang = "zh-CN";
+  u.rate = 1.02;
+  u.onend = () => setState("idle", "说话", "点一下");
+  u.onerror = () => setState("idle", "说话", "点一下");
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+
+async function speak(text) {
+  const clean = cleanForSpeech(text);
+  if (!clean) { setState("idle", "说话", "点一下"); return; }
+  setState("speak", "在说…", "Esc 停止");
+  setStatus("朗读中", "on");
+  try {
+    await playText(clean);
+  } catch (err) {
+    setStatus("服务端朗读不可用，改用浏览器音色", "warn");
+    speakBrowser(clean);
+  }
+}
+
+function stopSpeaking() {
+  try { audioEl.pause(); audioEl.currentTime = 0; } catch (e) {}
+  if (window.speechSynthesis) speechSynthesis.cancel();
+  setState("idle", "说话", "点一下");
+}
+
+/* ---------------- 交互 ---------------- */
+function withTimeout(promise, ms) {
+  // 权限气泡没人点的时候，getUserMedia 会一直挂着。kiosk 页面不能因为
+  // 一个悬着的 promise 就永远停在"正在初始化"。
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("等待权限超时")), ms)),
+  ]);
+}
+
+$("mic").addEventListener("click", () => {
+  if (S.state === "rec") { finishRec(); return; }
+  if (S.state === "speak") { stopSpeaking(); return; }
+  if (S.state === "idle") startRec();
+});
+// 按住空格说话（kiosk 模式下没有鼠标也行）
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && !e.repeat) {
+    e.preventDefault();
+    if (S.state === "speak") stopSpeaking();
+    if (S.state === "idle") { S.holding = true; startRec(); }
+  }
+  if (e.code === "Escape") stopSpeaking();
+});
+window.addEventListener("keyup", (e) => {
+  if (e.code === "Space" && S.holding) {
+    e.preventDefault();
+    S.holding = false;
+    if (S.state === "rec") finishRec();
+  }
+});
+$("dev").addEventListener("change", () => {
+  S.deviceId = $("dev").value;
+  localStorage.setItem("pa_mic", S.deviceId);
+  if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; }
+});
+$("voice").addEventListener("change", () => {
+  S.voiceName = $("voice").value;
+  localStorage.setItem("pa_voice", S.voiceName);
+  // 换音色时念一句短的，直接听差别；不打断正在进行的对话
+  if (S.state === "idle") {
+    playText("你好，我是你的助理。").catch(() => {});
+  }
+});
+
+(async function init() {
+  if (!navigator.mediaDevices || !window.isSecureContext) {
+    setStatus("必须用 https 或 localhost 打开，否则浏览器不给麦克风", "bad");
+    return;
+  }
+  setState("idle", "说话", "点一下");
+
+  // 权限状态直接可查：granted / denied / prompt。远程排查时这一行最有用。
+  try {
+    const p = await navigator.permissions.query({ name: "microphone" });
+    dbg("麦克风权限=" + p.state);
+  } catch (e) {
+    dbg("麦克风权限=查询失败 " + e.message);
+  }
+
+  try {
+    // 先要一次权限，否则 enumerateDevices 拿不到设备名字
+    S.stream = await withTimeout(navigator.mediaDevices.getUserMedia({ audio: true }), 8000);
+    await listDevices();
+  } catch (err) {
+    setStatus("还没拿到麦克风权限，点一下按钮再试", "warn");
+    listDevices().catch(() => {});
+  }
+  listVoices();
+  if (window.speechSynthesis) speechSynthesis.onvoiceschanged = () => { if (!VOICES.length) listVoices(); };
+  navigator.mediaDevices.ondevicechange = () => listDevices().catch(() => {});
+
+  try {
+    const h = await (await fetch("/health")).json();
+    setStatus(h.auth_required ? "就绪（需要 token）" : "就绪", "on");
+    dbg("初始化完成 auth=" + h.auth_required + " 设备数=" + $("dev").options.length);
+    if (h.auth_required && !TOKEN) {
+      addTurn("you", "这台服务开了鉴权，但这个页面没有 token。先打开主页面右上角填一次 token 再回来。", "", true);
+    }
+  } catch (err) {
+    setStatus("连不上服务", "bad");
+  }
+  if (S.state === "idle") setState("idle", "说话", "点一下");
+
+  // 朗读自检：?say=随便一句话，打开就念。用来验"页面→服务→音箱"这半条链路，
+  // 不需要麦克风权限。
+  const sayWhat = new URLSearchParams(location.search).get("say");
+  if (sayWhat) setTimeout(() => speak(sayWhat), 600);
+
+  // 自检模式：地址带 ?autotest=1 时，自动录 6 秒走完整链路。
+  // 用来看"麦克风→识别→回答"这条线通不通，尤其在没有人在现场的时候。
+  if (new URLSearchParams(location.search).has("autotest")) {
+    setStatus("自检：2 秒后开始录 6 秒，请对着麦克风说话", "warn");
+    setTimeout(async () => {
+      await startRec();
+      setTimeout(() => { if (S.state === "rec") finishRec(); }, 6000);
+    }, 2000);
+  }
+})();
+</script>
+</body>
+</html>

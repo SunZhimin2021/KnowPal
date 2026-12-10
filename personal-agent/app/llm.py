@@ -57,14 +57,20 @@ def embed(texts: list[str]) -> list[list[float]]:
     return out
 
 
-def chat(
+def chat_message(
     messages: list[dict],
     *,
     strong: bool = False,
+    tools: list[dict] | None = None,
+    tool_choice: str = "",
     max_tokens: int = 1200,
     temperature: float = 0.3,
     timeout: float = 300.0,
-) -> str:
+) -> dict:
+    """返回整条 assistant 消息（含 tool_calls），而不是只要正文。
+
+    tools 为空时不带这个字段：有些端点（尤其是中转）看到空数组会报 400。
+    """
     if strong:
         base = settings.strong_base_url
         model = settings.strong_chat_model
@@ -83,6 +89,10 @@ def chat(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if tools:
+        payload["tools"] = tools
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
     # qwen3 这类模型默认会先生成几百个思考 token 再给正文，而思考内容不返回给调用方。
     # 实测同一问题：不关思考 13.6s / 关掉 2.3s。Ollama 的 /v1 端点用 reasoning_effort="none" 关；
     # 换成不支持该参数的端点时把 LOCAL_REASONING_EFFORT 留空即可。
@@ -98,5 +108,29 @@ def chat(
     choices = data.get("choices") or []
     if not choices:
         raise LLMError(f"模型没有返回 choices：{str(data)[:300]}")
-    content = (choices[0].get("message") or {}).get("content") or ""
-    return content.strip()
+    choice = choices[0] or {}
+    message = choice.get("message") or {}
+    return {
+        "role": "assistant",
+        "content": message.get("content") or "",
+        "tool_calls": message.get("tool_calls") or [],
+        "finish_reason": choice.get("finish_reason") or "",
+        "usage": data.get("usage") or {},
+    }
+
+
+def chat(
+    messages: list[dict],
+    *,
+    strong: bool = False,
+    max_tokens: int = 1200,
+    temperature: float = 0.3,
+    timeout: float = 300.0,
+) -> str:
+    return chat_message(
+        messages,
+        strong=strong,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        timeout=timeout,
+    )["content"].strip()

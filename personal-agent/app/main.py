@@ -11,12 +11,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+import httpx
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, dsh, llm, memory, retrieval, router
+from . import agent, db, dsh, llm, mcp, memory, retrieval, router, skills, tools
 from . import library
 from .config import settings
 from .docmeta import clean_text
@@ -35,6 +36,16 @@ async def lifespan(_: FastAPI):
     await db.connect()
     settings.upload_temp_dir.mkdir(parents=True, exist_ok=True)
     settings.docs_dir.mkdir(parents=True, exist_ok=True)
+    settings.skills_dir.mkdir(parents=True, exist_ok=True)
+    if settings.skills_enabled:
+        log.info(
+            "技能：%d 个已加载（%s）%s",
+            len(skills.registry.enabled()),
+            settings.skills_dir,
+            "，允许执行自带脚本" if settings.skills_allow_exec else "",
+        )
+        for problem in skills.registry.errors():
+            log.warning("技能有问题：%s", problem)
     log.info(
         "启动完成 local=%s embed=%s strong=%s dsh=%s",
         settings.local_chat_model,
@@ -49,9 +60,24 @@ async def lifespan(_: FastAPI):
             "鉴权：**已关闭**（API_TOKEN 为空）。能连上本端口的任何人都可以读写资料库，"
             "请勿把该端口映射到公网"
         )
+    # MCP 服务器在后台连：某个服务器卡住（比如 uvx 首次下载）不能拖住 API 启动，
+    # 否则 healthcheck 会一直失败，整个服务被判定为不健康。
+    mcp_task: asyncio.Task | None = None
+    if settings.mcp_enabled:
+        async def _boot_mcp() -> None:
+            try:
+                await mcp.manager.load(settings.mcp_config)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("MCP 初始化失败：%s", exc)
+
+        mcp_task = asyncio.create_task(_boot_mcp())
+
     try:
         yield
     finally:
+        if mcp_task is not None and not mcp_task.done():
+            mcp_task.cancel()
+        await mcp.manager.close()
         await db.close()
 
 
@@ -90,6 +116,13 @@ class AskResponse(BaseModel):
     answer: str
     citations: list[dict] = []
     degraded: bool = False
+    tool_calls: list[dict] = []
+    steps: int = 1
+
+
+class ToolCallRequest(BaseModel):
+    name: str
+    args: dict = {}
 
 
 class TaskRequest(BaseModel):
@@ -130,6 +163,13 @@ async def health() -> dict:
         "dsh": settings.dsh_enabled,
         # 前端据此决定要不要显示 token 输入框
         "auth_required": bool(settings.api_token),
+        "tools_enabled": settings.tools_enabled,
+        "tools": len(tools.catalog()) if settings.tools_enabled else 0,
+        "skills": len(skills.registry.enabled()) if settings.skills_enabled else 0,
+        "mcp": [
+            {"name": s["name"], "connected": s["connected"], "tools": len(s["tools"])}
+            for s in await mcp.manager.status()
+        ],
     }
     try:
         async with db.pool().acquire() as conn:
@@ -200,10 +240,27 @@ async def ask(req: AskRequest) -> AskResponse:
 
     context, citations = retrieval.build_context(hits)
     profile_text = memory.render_profile(memory.load_profile())
+    tool_list = [
+        {"name": item["name"], "description": item["description"]}
+        for item in tools.catalog()
+    ] if settings.tools_enabled else []
+    skill_list = (
+        skills.prompt_lines(settings.skills_max_in_prompt)
+        if settings.skills_enabled and settings.tools_enabled
+        else []
+    )
 
-    messages = [{"role": "system", "content": build_system(profile_text, context)}]
+    messages = [{
+        "role": "system",
+        "content": build_system(profile_text, context, tools=tool_list, skill_list=skill_list),
+    }]
     messages += [{"role": item["role"], "content": item["content"]} for item in history]
-    messages.append({"role": "user", "content": build_user_message(clean, context)})
+    user_text = build_user_message(clean, context)
+    if skill_list:
+        # 实测有效：技能清单放系统提示里，模型有一半概率当没看见；
+        # 在问题后面补一句，命中率明显上去，而且不会让无关问题乱调技能。
+        user_text += "\n\n（如果这次请求能对上某个技能，第一个动作必须是 use_skill 加载它。）"
+    messages.append({"role": "user", "content": user_text})
 
     strong = decision.route == "deep"
     degraded = False
@@ -214,20 +271,29 @@ async def ask(req: AskRequest) -> AskResponse:
         reason = decision.reason + "（未配置强模型，已降级本地）"
 
     try:
-        answer = await asyncio.to_thread(llm.chat, messages, strong=strong)
+        result = await agent.run(
+            messages, strong=strong, max_steps=settings.tool_max_steps
+        )
     except llm.LLMError as exc:
         raise HTTPException(503, f"模型调用失败：{exc}") from exc
 
+    answer = result.answer
+    degraded = degraded or result.degraded
     if not answer:
         answer = "（模型返回了空内容，可能是上下文超长或模型异常）"
 
     await memory.append_episode(
         req.session_id, "assistant", answer,
-        {"route": decision.route, "citations": citations},
+        {
+            "route": decision.route,
+            "citations": citations,
+            "tools": [item["name"] for item in result.tool_calls],
+        },
     )
     return AskResponse(
         route=decision.route, reason=reason, answer=answer,
         citations=citations, degraded=degraded,
+        tool_calls=result.tool_calls, steps=result.steps,
     )
 
 
@@ -236,6 +302,259 @@ async def run_task(req: TaskRequest) -> dict:
     if not req.task.strip():
         raise HTTPException(400, "空任务")
     return await dsh.run_task(req.task.strip(), workspace=req.workspace)
+
+
+# ============ 工具与 MCP ============
+
+
+@app.get("/tools", dependencies=AUTH)
+async def list_tools() -> dict:
+    """当前模型能调用哪些工具，以及 MCP 服务器连上没有。
+
+    排查 MCP 先看这个：服务器连上了但工具列表是空的，说明 tools/list 有问题；
+    根本没出现，说明配置文件没读进去（看 warnings 和 config 路径）。
+    """
+    return {
+        "enabled": settings.tools_enabled,
+        "max_steps": settings.tool_max_steps,
+        "timeout": settings.tool_timeout,
+        "max_output": settings.tool_max_output,
+        "tools": tools.catalog(),
+        "mcp": {
+            "enabled": settings.mcp_enabled,
+            "config": str(settings.mcp_config),
+            "servers": await mcp.manager.status(),
+            "warnings": mcp.manager.warnings,
+        },
+    }
+
+
+@app.post("/tools/call", dependencies=AUTH)
+async def call_tool(req: ToolCallRequest) -> dict:
+    """手工调一个工具。接新 MCP 服务器时先用它打一枪，比问模型快。"""
+    result = await tools.run(req.name.strip(), req.args or {})
+    return {
+        "ok": result.ok,
+        "name": result.name,
+        "source": result.source,
+        "server": result.server,
+        "ms": result.ms,
+        "text": result.text,
+    }
+
+
+@app.get("/mcp/config", dependencies=AUTH)
+async def mcp_config_get() -> dict:
+    """mcp_servers.json 的原文，给工具页的编辑器用。"""
+    path = settings.mcp_config
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = '{\n  "mcpServers": {}\n}\n'
+    except OSError as exc:
+        raise HTTPException(500, f"读不到 {path}：{exc}") from exc
+    return {
+        "path": str(path),
+        "text": text,
+        "servers": await mcp.manager.status(),
+        "warnings": mcp.manager.warnings,
+    }
+
+
+class MCPConfigBody(BaseModel):
+    text: str
+
+
+@app.put("/mcp/config", dependencies=AUTH)
+async def mcp_config_put(req: MCPConfigBody) -> dict:
+    """保存 MCP 配置并重连。先解析校验，坏配置不落盘。"""
+    try:
+        data = json.loads(req.text)
+    except ValueError as exc:
+        raise HTTPException(400, f"不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("mcpServers"), dict):
+        raise HTTPException(400, '顶层要有 "mcpServers" 对象，例如 {"mcpServers": {...}}')
+
+    servers, warnings = mcp.parse_servers(data)  # 只校验，不连
+    path = settings.mcp_config
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(req.text, encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(500, f"写不进去（{path} 可能是只读挂载）：{exc}") from exc
+
+    await mcp.manager.load(path)
+    return {
+        "ok": True,
+        "count": len(servers),
+        "servers": await mcp.manager.status(),
+        "warnings": warnings + mcp.manager.warnings,
+    }
+
+
+@app.post("/mcp/reload", dependencies=AUTH)
+async def mcp_reload() -> dict:
+    """改完 mcp_servers.json 不用重启容器，调这个重新连一遍。"""
+    await mcp.manager.load(settings.mcp_config)
+    return {
+        "ok": True,
+        "servers": await mcp.manager.status(),
+        "warnings": mcp.manager.warnings,
+    }
+
+
+# ============ 技能 ============
+
+
+@app.get("/skills", dependencies=AUTH)
+async def skills_list() -> dict:
+    skills.registry.reload()
+    return {
+        "enabled": settings.skills_enabled,
+        "dir": str(settings.skills_dir),
+        "allow_exec": settings.skills_allow_exec,
+        "max_in_prompt": settings.skills_max_in_prompt,
+        "skills": [item.catalog() for item in skills.registry.all()],
+        "errors": skills.registry.errors(),
+    }
+
+
+@app.get("/skills/{name}", dependencies=AUTH)
+async def skill_detail(name: str) -> dict:
+    skill = skills.registry.get(name)
+    if skill is None:
+        raise HTTPException(404, f"没有叫 {name} 的技能")
+    data = skill.catalog()
+    data["body"] = skill.body[:20000]
+    # 编辑要的是**整份文件**（含 frontmatter），body 是去掉头部之后的正文
+    md = skill.path / "SKILL.md"
+    try:
+        data["raw"] = md.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        data["raw"] = skill.body
+        data["error"] = f"读不到 SKILL.md：{exc}"
+    return data
+
+
+class SkillToggle(BaseModel):
+    enabled: bool
+
+
+class SkillBody(BaseModel):
+    """网页上编辑 SKILL.md 的全文（含 frontmatter）。"""
+
+    body: str
+
+
+class SkillNew(BaseModel):
+    name: str
+    description: str
+    body: str = ""
+
+
+@app.post("/skills", dependencies=AUTH)
+async def skill_create(req: SkillNew) -> dict:
+    try:
+        result = await asyncio.to_thread(skills.create, req.name, req.description, req.body)
+    except skills.SkillError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await asyncio.to_thread(skills.registry.reload)
+    result["skill"] = skills.registry.get(result["name"]).catalog()
+    return result
+
+
+@app.put("/skills/{name}", dependencies=AUTH)
+async def skill_update(name: str, req: SkillBody) -> dict:
+    try:
+        result = await asyncio.to_thread(skills.save_body, name, req.body)
+    except skills.SkillError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await asyncio.to_thread(skills.registry.reload)
+    skill = skills.registry.get(result["name"])
+    result["skill"] = skill.catalog() if skill else None
+    return result
+
+
+@app.post("/skills/{name}/toggle", dependencies=AUTH)
+async def skill_toggle(name: str, req: SkillToggle) -> dict:
+    try:
+        skill = skills.registry.set_enabled(name, req.enabled)
+    except skills.SkillError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "skill": skill.catalog()}
+
+
+@app.delete("/skills/{name}", dependencies=AUTH)
+async def skill_delete(name: str) -> dict:
+    try:
+        return skills.delete(name)
+    except skills.SkillError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/skills/import", dependencies=AUTH)
+async def skills_import(files: list[UploadFile] = File(...), paths: str = Form("")) -> dict:
+    """导入技能：传一个 zip，或者直接把技能目录拖进来（含 SKILL.md 的那一层）。
+
+    zip 里可以是单个技能，也可以是多份（每份一个含 SKILL.md 的目录）。
+    同名技能会被覆盖——这是有意的：改完技能重新传一次就行。
+    """
+    if not files:
+        raise HTTPException(400, "没有收到文件")
+
+    hinted: list[str] = []
+    if paths.strip():
+        try:
+            parsed = json.loads(paths)
+            if isinstance(parsed, list):
+                hinted = [str(x) for x in parsed]
+        except ValueError:
+            hinted = []
+
+    batch = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+    root = settings.upload_temp_dir / f"skills-{batch}"
+    limit_bytes = settings.max_upload_mb * 1024 * 1024
+
+    def save_all() -> list[Path]:
+        root.mkdir(parents=True, exist_ok=True)
+        saved: list[Path] = []
+        total = 0
+        for index, item in enumerate(files):
+            hint = hinted[index] if index < len(hinted) else ""
+            rel = library.safe_relpath(hint or item.filename or "")
+            if not rel:
+                continue
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("wb") as out:
+                shutil.copyfileobj(item.file, out)
+            total += dest.stat().st_size
+            if total > limit_bytes:
+                raise ValueError(f"文件总量超过上限 {settings.max_upload_mb} MB")
+            saved.append(dest)
+        return saved
+
+    try:
+        saved = await asyncio.to_thread(save_all)
+        if not saved:
+            raise HTTPException(400, "没有可导入的文件")
+        if len(saved) == 1 and saved[0].suffix.lower() == ".zip":
+            result = await asyncio.to_thread(skills.import_zip, saved[0])
+        elif len(saved) == 1 and saved[0].suffix.lower() == ".md":
+            result = await asyncio.to_thread(
+                skills.import_md, saved[0].name, saved[0].read_text(encoding="utf-8")
+            )
+        else:
+            result = await asyncio.to_thread(skills.import_dir, root)
+    except ValueError as exc:
+        raise HTTPException(413, str(exc)) from exc
+    except skills.SkillError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    result["skills"] = [item.catalog() for item in skills.registry.all()]
+    return result
 
 
 @app.post("/files", dependencies=AUTH)
@@ -730,7 +1049,179 @@ async def library_chat(doc_id: str, req: DocChatRequest) -> dict:
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    # no-cache：页面是挂载进容器的，改完刷新就该看到新的。
+    # 不加这个，浏览器会拿旧的 index.html 缓存，表现成"菜单变了但功能没变"。
+    return FileResponse(
+        str(STATIC_DIR / "index.html"), headers={"Cache-Control": "no-cache, must-revalidate"}
+    )
+
+
+@app.get("/voice")
+async def voice_page() -> FileResponse:
+    """语音模式：给会议室那台机器全屏用，和资料浏览完全是两套界面。"""
+    return FileResponse(
+        str(STATIC_DIR / "voice.html"), headers={"Cache-Control": "no-cache, must-revalidate"}
+    )
+
+
+MAX_VOICE_BYTES = 32 * 1024 * 1024
+
+
+class AsrResponse(BaseModel):
+    text: str
+    ms: int = 0
+    total_ms: int = 0
+    seconds: float = 0.0
+
+
+def _post_asr(body: bytes) -> dict:
+    resp = httpx.post(
+        f"{settings.voice_asr_url}/asr",
+        content=body,
+        headers={"Content-Type": "audio/wav"},
+        timeout=settings.voice_asr_timeout,
+    )
+    if resp.status_code != 200:
+        detail = resp.text[:300]
+        try:
+            detail = resp.json().get("error") or detail
+        except ValueError:
+            pass
+        raise HTTPException(resp.status_code if resp.status_code < 500 else 502, f"识别服务返回：{detail}")
+    return resp.json()
+
+
+@app.post("/voice/asr", response_model=AsrResponse, dependencies=AUTH)
+async def voice_asr(request: Request) -> AsrResponse:
+    """收一段 16k 单声道 WAV，返回文字。
+
+    识别本身在宿主机上跑（faster-whisper），这里只做转发：
+    容器不装模型，模型只在 Apple 芯片上跑一次，换机器时改 VOICE_ASR_URL 就行。
+    """
+    if not settings.voice_asr_url:
+        raise HTTPException(503, "没有配置语音识别服务（VOICE_ASR_URL 为空）")
+
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "空的音频")
+    if len(body) > MAX_VOICE_BYTES:
+        raise HTTPException(413, f"音频太大：{len(body)} 字节")
+
+    try:
+        data = await asyncio.to_thread(_post_asr, body)
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            503, f"连不上识别服务 {settings.voice_asr_url}（在 Mac 上启动 voice/asr_server.py）"
+        ) from exc
+
+    return AsrResponse(
+        text=clean_text(data.get("text") or ""),
+        ms=int(data.get("ms") or 0),
+        total_ms=int(data.get("total_ms") or 0),
+        seconds=float(data.get("seconds") or 0.0),
+    )
+
+
+@app.get("/voice/health", dependencies=AUTH)
+async def voice_health() -> dict:
+    """识别服务在不在。查这个比翻 /health 好定位。"""
+    if not settings.voice_asr_url:
+        return {"configured": False, "ok": False, "hint": "VOICE_ASR_URL 为空"}
+    try:
+        resp = await asyncio.to_thread(
+            httpx.get, f"{settings.voice_asr_url}/health", timeout=5.0
+        )
+        return {"configured": True, "url": settings.voice_asr_url,
+                "ok": resp.status_code == 200, "upstream": resp.json()}
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"configured": True, "url": settings.voice_asr_url, "ok": False,
+                "error": str(exc)}
+
+
+class TtsRequest(BaseModel):
+    text: str
+    voice: str = ""
+    rate: int = 0
+
+
+@app.get("/voice/voices", dependencies=AUTH)
+async def voice_voices() -> dict:
+    """宿主机上装了哪些说话人（`say -v '?'`）。前端据此填下拉框。"""
+    if not settings.voice_asr_url:
+        return {"voices": [], "hint": "VOICE_ASR_URL 为空"}
+    try:
+        resp = await asyncio.to_thread(
+            httpx.get, f"{settings.voice_asr_url}/voices", timeout=10.0
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"voices": [], "error": str(exc)}
+
+
+@app.post("/voice/tts", dependencies=AUTH)
+async def voice_tts(req: TtsRequest) -> Response:
+    """把一段文字念成 WAV 返回。
+
+    用宿主机的 say，不用浏览器 speechSynthesis：kiosk 里浏览器能不能拿到
+    系统音色是不确定的，而这台机器上装了哪些声音是确定的。
+    """
+    if not settings.voice_asr_url:
+        raise HTTPException(503, "没有配置语音服务（VOICE_ASR_URL 为空）")
+    text = clean_text(req.text).strip()
+    if not text:
+        raise HTTPException(400, "空文本")
+
+    try:
+        resp = await asyncio.to_thread(
+            httpx.post,
+            f"{settings.voice_asr_url}/tts",
+            json={"text": text, "voice": req.voice, "rate": req.rate},
+            timeout=90.0,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"连不上语音服务：{exc}") from exc
+
+    if resp.status_code != 200:
+        detail = resp.text[:300]
+        try:
+            detail = resp.json().get("error") or detail
+        except ValueError:
+            pass
+        raise HTTPException(502 if resp.status_code >= 500 else resp.status_code, f"朗读失败：{detail}")
+
+    return Response(content=resp.content, media_type="audio/wav")
+
+
+@app.get("/voice/debug", dependencies=AUTH)
+async def voice_debug(msg: str = "") -> dict:
+    """自检用的上报通道：页面把每一步的状态打到这里，方便远程看卡在哪。
+
+    只有带 ?autotest=1 / ?dbg=1 的页面才会调它，正常使用不会产生噪音。
+    """
+    log.info("[voice-debug] %s", clean_text(msg)[:300])
+    return {"ok": True}
+
+
+class ClientError(BaseModel):
+    text: str = ""
+    ua: str = ""
+    href: str = ""
+
+
+@app.post("/debug/client")
+async def client_error(req: ClientError) -> dict:
+    """浏览器里的 JS 报错上报（不带鉴权：页面自己出问题时，token 也可能是原因之一）。
+
+    没有这个，远端浏览器白屏就只能靠猜——控制台在别人屏幕上。
+    """
+    log.warning(
+        "[client-error] %s | ua=%s | href=%s",
+        clean_text(req.text)[:1200],
+        clean_text(req.ua)[:120],
+        clean_text(req.href)[:200],
+    )
+    return {"ok": True}
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

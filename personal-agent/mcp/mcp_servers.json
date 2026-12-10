@@ -1,0 +1,4 @@
+{
+  "_note": "真正的 MCP 配置在仓库根目录的 mcp_servers.json。这个文件只是同一个模板的副本，容器不会读它（MCP_CONFIG=/data/mcp/mcp_servers.json，对应根目录那份）。改配置请改根目录那份。",
+  "mcpServers": {}
+}

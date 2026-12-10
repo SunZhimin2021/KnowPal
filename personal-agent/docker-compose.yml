@@ -35,6 +35,15 @@ services:
       # 上传先落到 uploads/，处理完再搬进 library/。两个位置都可用 .env 改。
       - ./uploads:/data/uploads
       - ./library:/data/library
+      # 前端页面挂进去：改 HTML 不用重建镜像，刷新页面就生效。
+      # 不挂的话每改一次界面都要 docker compose build，几分钟起步。
+      - ./static:/app/static
+      # MCP 服务器配置：工具页可以直接编辑保存，所以不能只读
+      - ./mcp_servers.json:/data/mcp/mcp_servers.json
+      # 技能目录：网页上导入的技能直接写到这里，宿主机上能看见、能备份、能手工放
+      - ./skills:/data/skills
+      # uvx 缓存：uvx 跑的 MCP 服务器首次会从 PyPI 下载，别让它在容器重建后又下一遍
+      - uv-cache:/root/.cache/uv
     depends_on:
       db:
         condition: service_healthy
@@ -67,3 +76,4 @@ services:
 
 volumes:
   pgdata:
+  uv-cache:

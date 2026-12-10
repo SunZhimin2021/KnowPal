@@ -226,6 +226,19 @@ bash scripts/smoke_library.sh   # 端到端：上传 → 处理 → 列表 → �
 | GET | `/library/docs/{id}/threads` | 这份文档的历史对话列表 |
 | GET | `/library/threads/{id}` | 某条对话的全部消息 |
 | DELETE | `/library/threads/{id}` | 删掉一条对话 |
+| GET | `/voice` | 语音模式页面（点一下说话） |
+| POST | `/voice/asr` | 请求体是 16k 单声道 WAV，回识别文字 |
+| POST | `/voice/tts` | `{text, voice}` → WAV 音频 |
+| GET | `/voice/voices` | 宿主机上有哪些朗读音色 |
+| GET | `/voice/health` | 语音服务在不在（比翻 `/health` 好定位） |
+| GET | `/tools` | 当前可用的工具 + MCP 服务器状态 |
+| POST | `/tools/call` | 手工调一个工具（`{name, args}`），验证用 |
+| POST | `/mcp/reload` | 重新读 `mcp_servers.json` 并重连 |
+| GET | `/mcp/config` | `mcp_servers.json` 原文（工具页编辑器用） |
+| PUT | `/mcp/config` | 保存配置（先校验 JSON）并重连 |
+| GET | `/skills` | 技能清单 + 解析错误 |
+| POST | `/skills/import` | 导入技能（zip 或目录） |
+| POST | `/skills/{name}/toggle` | 启用 / 停用技能 |
 
 ---
 
@@ -243,6 +256,277 @@ tailscale serve --bg http://127.0.0.1:8080   # 在 Mac 上执行
 它会打印一个 `https://mac-mini.xxx.ts.net` 的地址，手机浏览器打开就是聊天界面。**必须是 https**，否则麦克风和 PWA 装不上。
 
 首次打开在右上角填 `API_TOKEN`，存在 localStorage 里。加到主屏幕就是一个 App。
+
+---
+
+## 5b. 语音：插上免提音箱就能说话
+
+Jabra Speak 510 这类"免提音箱"插上就是一块普通声卡，不需要驱动。助理缺的是**耳朵和嘴**，
+这里补上：识别在本机跑，朗读用 macOS 自带的 `say`，音频不出局域网。
+
+```
+Jabra ──USB──> Chrome(/voice) ──> api 容器 ──> 宿主机 voice 服务(8081)
+                    ↑                                  ├─ faster-whisper：听
+                    └──────── 回答文字 ←────────────────┤
+                                                       └─ say：说
+```
+
+识别模型不能塞进 api 镜像（1.5G，且要跑在 Apple 芯片上），所以它是宿主机上一个独立进程，
+api 通过 `host.docker.internal:8081` 转发。换机器时只改 `VOICE_ASR_URL`。
+
+### 装（一次性，约 5 分钟，其中 3 分钟在下模型）
+
+```bash
+bash scripts/install_voice.sh          # 建 venv、装 faster-whisper、下模型、开机自启
+echo 'VOICE_ASR_URL=http://host.docker.internal:8081' >> .env
+docker compose up -d api
+```
+
+模型 1.5G，从 `hf-mirror.com` 用 curl 下（国内直连 HuggingFace 不通；而且
+python 的 TLS 握手会被 hf-mirror 断掉，只有 curl 能下——这就是
+`fetch_voice_model.sh` 用 curl 的原因）。
+
+### 用
+
+1. 插上 Jabra。`python voice/audio_device.py` 看设备名——**注意别让向日葵这类虚拟声卡
+   占着默认输入**，否则录到的是远程桌面那路音频。
+2. 把默认输入输出切过去（不用装 SwitchAudioSource，脚本直接调 CoreAudio）：
+   ```bash
+   .venv/bin/python voice/audio_device.py --input Jabra --output Jabra
+   ```
+3. 打开 `http://127.0.0.1:8080`，**就在对话界面里**：输入框左边的麦克风按钮点一下开始说，
+   停顿 1 秒自动发送；右边那个喇叭按钮决定打字提问时要不要也念出来。
+   「语音」折叠栏里可以选麦克风和音色。
+
+语音是对话页的一部分，不单开窗口。`/voice` 那个独立页面是给会议室大屏/kiosk 留的
+（一个大按钮，全屏用），日常不需要它；想开机自动全屏就 `bash scripts/install_kiosk.sh`。
+
+### 实测延迟（M4，5.8 秒问句）
+
+| 环节 | 耗时 | 说明 |
+|---|---|---|
+| 识别 | 1.6s | large-v3-turbo + Metal(MPS) + 贪心解码 |
+| 检索+模型 | 2～8s | 取决于回答长度，qwen3-no-think 在 Jetson 上 |
+| 朗读 | 0.6s | `say` 合成一整段，长回答按句切会更快出声 |
+
+同一个模型换个后端差别很大：CPU+int8+beam5 要 4.4s，MPS+beam1 只要 1.6s。
+`ASR_DEVICE=mps` 是默认值，加载失败会自动退回 CPU。
+
+### 调
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `VOICE_ASR_URL` | 空（关闭语音） | 识别服务地址，容器里要写 `host.docker.internal` |
+| `ASR_MODEL` | `large-v3-turbo` | 换 `medium`/`small` 更快但术语准确率会降 |
+| `ASR_DEVICE` | `mps` | 换 `cpu` 时 `ASR_COMPUTE` 建议 `float32` |
+| `ASR_BEAM` | `1` | 调到 5 更准一些，慢一倍 |
+
+单人使用建议保持默认。会议室多人、有回声的环境，`large-v3-turbo` 仍然比 `medium` 稳。
+
+### 排错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 页面说"识别服务连不上" | 宿主机服务没起来 | `curl 127.0.0.1:8081/health`；`launchctl kickstart -k gui/$(id -u)/com.personal-agent.asr` |
+| 识别出来的都是乱码/空 | 默认麦克风是虚拟声卡 | `audio_device.py --input Jabra` |
+| 声音从 Mac 小喇叭出 | 默认输出没切 | `audio_device.py --output Jabra` |
+| 一直"正在初始化" | 麦克风授权框没人点 | 点一下中间按钮；kiosk 脚本里有 `--use-fake-ui-for-media-stream` 关掉弹窗 |
+| `say 合成失败` | 音色名字不对（含空格要整个传） | `curl 127.0.0.1:8081/voices` 看准确名字 |
+
+---
+
+## 5c. 工具调用与 MCP
+
+模型不再只是"检索 + 说话"，它可以**要工具**：先调用，拿到结果再回答。
+工具分两类：
+
+| 来源 | 例子 | 怎么来的 |
+|---|---|---|
+| 内置 | `now` `search_library` `recent_docs` `fetch_url` | 写在 `app/tools.py` 里，跟容器一起发布 |
+| MCP | 任何实现了 MCP 的服务器 | 配在 `mcp_servers.json`，容器里 spawn 或 HTTP 连过去 |
+
+```
+用户提问 ─> 模型(带 tools) ─┬─ 直接回答 ─> 结束
+                            └─ tool_calls ─> 执行 ─> 结果回填 ─> 再问（最多 TOOL_MAX_STEPS 轮）
+```
+
+界面上每次工具调用都会显示成一条可展开的"用了 N 个工具"，点开能看到参数、耗时和它到底返回了什么——
+这句话是**查过资料库**还是**模型自己编的**，一眼就能分辨。
+
+### 内置工具
+
+| 工具 | 干什么 | 什么时候会被叫 |
+|---|---|---|
+| `now` | 当前日期时间（含星期） | "现在几点""今天周几" |
+| `search_library` | 语义检索资料库，返回片段 + 文档标题/编号/页码 | "我的资料里有没有零信任的标准" |
+| `recent_docs` | 最近入库的文档列表 | "我最近上传了什么" |
+| `fetch_url` | 读一个网页/接口的正文 | "看看这个链接讲了什么" |
+
+关掉工具总开关（`TOOLS_ENABLED=false`）就完全回到以前的行为，模型不会收到 `tools` 字段。
+
+### 接 MCP 服务器
+
+配置在仓库根目录的 `mcp_servers.json`，格式和 Claude Desktop / Cursor 的 `mcpServers` 一样，
+复制粘贴过来即可，另外多认三个字段：`enabled`（默认 true）、`timeout`、`allowedTools`（只暴露其中几个）。
+
+```json
+{
+  "mcpServers": {
+    "demo": {
+      "command": "python",
+      "args": ["/app/mcp/example_server.py"]
+    },
+    "mac-host": {
+      "url": "http://host.docker.internal:8097/mcp"
+    }
+  }
+}
+```
+
+- **stdio**（有 `command`）：容器里拉起子进程。镜像里装了 `uv`，所以可以直接写
+  `{"command": "uvx", "args": ["mcp-server-fetch"]}` 跑现成的 Python 服务器（首次会从 PyPI 下载，之后走 `uv-cache` 卷）。
+- **HTTP**（有 `url`）：`streamable HTTP` 传输，JSON 和 SSE 两种回包都支持。
+  跑在 Mac 宿主机上的服务器，容器里用 `host.docker.internal:端口` 访问。
+
+> 镜像里**没有 node / npx**（体积和墙内下载都不划算），所以
+> `npx @modelcontextprotocol/server-xxx` 这类服务器不能在容器里直接跑。三条路：
+> ① 找同功能的 Python 版用 `uvx` 跑；② 把 node 型服务器跑在 Mac 上，用 HTTP 连；
+> ③ 自己在 Dockerfile 里加 `apt-get install -y nodejs npm`。
+
+改完配置不用重启容器：
+
+```bash
+curl -X POST -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8080/mcp/reload
+```
+
+也可以在网页「工具」页最下面直接编辑 `mcp_servers.json`（保存时会先校验 JSON，再写盘重连）；
+加一个服务器不用去终端。
+
+然后打开网页的「工具」页，能看到每个服务器的连接状态、协议版本、暴露了哪些工具。
+无参数的工具旁边有「试一下」，不用麻烦模型。
+
+先验证链路是否通：
+
+```bash
+# 把 demo 的 enabled 改成 true，然后
+docker compose exec -T api python scripts/test_mcp.py   # 19 项自检：两种传输、过滤、错误、重载
+```
+
+### 排错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 工具页里服务器显示"未连接" | 命令不存在 / 端口不通 | 看 `docker compose logs api` 里 `MCP xxx 连接失败`，那里带着 stderr 尾巴 |
+| 报"找不到可执行文件 npx" | 镜像没装 node | 换 `uvx` 的 Python 版，或把服务器跑在 Mac 上用 HTTP 连 |
+| 连上了但工具是空的 | 没实现 `tools/list`，或 `allowedTools` 全过滤了 | 页面上有同样的提示；`curl /tools` 看 `servers[].tools` |
+| 模型从不调用工具 | 走的模型不支持 function calling | `/tools` 里 `enabled` 是 true 才说明工具送出去了；换个支持 tools 的模型 |
+| 调用了但答非所问 | 工具返回内容太长被截断 | 调 `TOOL_MAX_OUTPUT`（默认 4000 字） |
+| 每轮都要工具、收不住 | 小模型 + 工具太多 | 调小 `TOOL_MAX_STEPS`（默认 4），或减少 `allowedTools` |
+
+**安全边界**：MCP 服务器就是能执行命令的进程，`mcp_servers.json` 等于一份代码执行清单。
+不要把写权限交给别人，也不要配来路不明的 `url`。`fetch_url` 能访问内网地址，
+所以端口依旧不能映射到公网（和 `API_TOKEN` 那条注意事项是一回事）。
+
+---
+
+## 5d. 技能：按需加载的操作手册
+
+工具让模型"能动手"，技能让它"知道该怎么做"。一个技能就是一个目录：
+
+```
+skills/doc-brief/
+├── SKILL.md            ← 必需：frontmatter + 正文（模型加载后照做的流程）
+└── scripts/outline.py  ← 可选：自带的脚本 / 模板 / 参考资料
+```
+
+```markdown
+---
+name: doc-brief
+description: 把一份文档整理成结构化速读笔记。用户说"速读""简报""要点"时用。
+allowed-tools: [search_library]
+---
+# 资料速读
+1. 先确定是哪一份文档…
+2. 用 search_library 取原文…
+3. 按 结论/要点/风险 三段输出…
+```
+
+格式和 Claude / DSH 的技能一致，**拷进来就能用**。
+
+### 为什么叫"按需"
+
+10 个技能、每个正文 2000 字，全塞进提示词就是两万字，还没开口就把窗口占满了。所以：
+
+| 阶段 | 模型看到什么 | 成本 |
+|---|---|---|
+| 平时 | 只有 `name` + 一句 `description`（系统提示末尾） | 每个技能约 30 token |
+| 任务对得上 | 先调 `use_skill` 拿正文 | 一次工具调用，约 1s |
+| 需要附件 | `use_skill(name=..., file="scripts/xxx.py")` | 同上 |
+
+### 导入 / 新建 / 编辑
+
+网页「技能」页，四件事都能做：
+
+| 做什么 | 怎么用 |
+|---|---|
+| **导入** | 「导入 zip」选一个 `.zip`（一个或多个技能）、「导入目录」直接选技能目录、或者把 zip / `SKILL.md` / 整个目录**拖到虚线上** |
+| **新建** | 「＋ 新建技能」填名字 + 一句话说明，自动生成骨架并打开编辑器 |
+| **编辑** | 每行的「编辑」按钮：整份 `SKILL.md`（含 frontmatter）在一个文本框里改，保存后立刻生效——下一次提问就用新的说明，不用重启 |
+| **停用 / 删除** | 复选框停用（只是从提示词清单里拿掉，目录留着）；删除会真的删目录 |
+
+改名也可以：在 frontmatter 里改 `name` 再保存，目录会跟着改名；重名会直接报错。
+坏内容（YAML 写坏、没有正文）**不会写盘**，保存时会当场提示。
+
+也可以手工放：`cp -r 某个技能 ~/apps/personal-agent/skills/`，刷新页面就有（写权限在宿主机上）。
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $API_TOKEN" \
+     -F "files=@meeting-notes.zip" http://127.0.0.1:8080/skills/import
+
+curl -s -X POST -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"name":"weekly-report","description":"周五把本周资料整理成周报"}' \
+     http://127.0.0.1:8080/skills
+```
+
+### 自带脚本（默认关闭）
+
+技能里可以放 `.py / .sh / .js`，由 `run_skill_script` 执行。这条链路默认是关的——
+**打开它等于允许任何能上传技能的人在容器里执行任意命令**：
+
+```bash
+# .env: SKILLS_ALLOW_EXEC=true
+docker compose up -d api
+```
+
+### 一个坑：技能段必须放在提示词最后
+
+同一个问题（"帮我速读一下 #0015"），技能段放在工具段**前面**时，模型直接调 `search_library`、
+根本不加载技能；挪到系统提示**最后**，它就会老老实实先 `use_skill`。8B 的模型对靠后的内容
+注意力明显更强。另外在用户消息末尾补一句"如果对得上某个技能，第一个动作必须是 use_skill"，
+命中率还能再上一层（实测 6 个问题的 A/B 里，这是唯一有区别的一项）。
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/skills` | 全部技能（含停用的）+ 解析错误 |
+| GET | `/skills/{name}` | 单个技能详情（`body` 是正文，`raw` 是整份 SKILL.md） |
+| POST | `/skills` | 新建：`{name, description, body?}` |
+| PUT | `/skills/{name}` | 编辑整份 SKILL.md：`{body}`；先校验再落盘 |
+| POST | `/skills/import` | 导入 zip / 目录 / 单个 `.md` |
+| POST | `/skills/{name}/toggle` | `{enabled: false}` 停用 / 启用 |
+| DELETE | `/skills/{name}` | 删除（目录一起删） |
+
+### 排错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 技能页看不到某个技能 | 目录里没有 `SKILL.md`，或 YAML 头部写坏了 | `/skills` 的 `errors` 字段会说明原因 |
+| 改了页面没变化 | 浏览器拿了旧缓存 | 页面现在带 `Cache-Control: no-cache`，普通刷新即可；老页面需要强刷一次（Cmd+Shift+R） |
+| 保存提示 YAML 错 | frontmatter 不是合法 YAML | 坏内容不会落盘，改好再存 |
+| 模型从不加载技能 | 技能说明没写清"什么时候用" | `description` 里写触发词（"用户说…时用"），它比正文更影响判断 |
+| 加载了但没照做 | 正文太抽象 | 写成可执行的步骤和固定格式，别写"注意质量"这种话 |
+| `run_skill_script` 说开关没开 | `SKILLS_ALLOW_EXEC=false` | 见上面"自带脚本"，想清楚风险再开 |
 
 ---
 
@@ -343,14 +627,19 @@ app/            主程序
   docmeta.py    分类与命名的纯函数，可单测（scripts/test_docmeta.py）
   worker.py     后台入库任务
   dsh.py        DSH 桥客户端
+voice/          语音（跑在宿主机，不在容器里）
+  asr_server.py 识别 + 朗读服务，监听 127.0.0.1:8081
+  audio_device.py 看 / 切系统默认输入输出设备
 memory/         你的画像（人可读，直接改）
 corpus/         原始资料；inbox/ 收上传
 uploads/        上传临时目录，处理完自动清掉（可改 .env 换位置）
 library/        资料库永久目录，按 分类/编号-标题 存（可改 .env 换位置）
-static/         浏览器界面（对话 / 资料整理 / 资料浏览）
+static/         浏览器界面（对话 / 资料整理 / 资料浏览 / voice.html 语音）
 clients/cli.py  笔记本命令行
-scripts/        bootstrap / smoke / smoke_library / dsh_bridge
+scripts/        bootstrap / smoke / smoke_library / dsh_bridge / install_voice
 ```
+
+语音模型不在仓库里，单独放在 `~/apps/voice-asr/models/`（1.5G，别提交）。
 
 **`memory/` 和 `corpus/` 是你的隐私，别推到公开仓库。**
 

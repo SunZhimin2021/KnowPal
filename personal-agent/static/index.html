@@ -54,9 +54,45 @@
   .bot { align-self:flex-start; background:var(--card); border:1px solid var(--line); border-bottom-left-radius:4px; }
   .meta { font-size:11px; color:var(--muted); margin-top:6px; }
   .cite { font-size:12px; color:var(--muted); margin-top:6px; border-top:1px dashed var(--line); padding-top:6px; }
+  /* 工具调用：默认收起，点开看参数和它到底返回了什么 */
+  .toolbox { margin-top:8px; border-top:1px dashed var(--line); padding-top:6px; font-size:12px; color:var(--muted); }
+  .toolbox summary { cursor:pointer; list-style:none; }
+  .toolbox summary::-webkit-details-marker { display:none; }
+  .toolbox summary::before { content:"▸ "; }
+  .toolbox[open] summary::before { content:"▾ "; }
+  .tool-call { margin-top:6px; white-space:pre-wrap; word-break:break-word;
+    font:11.5px/1.5 ui-monospace,monospace; background:var(--bg); border-radius:8px; padding:6px 8px; }
+  .tool-row { padding:9px 0; border-bottom:1px solid var(--line); }
+  .tool-row:last-child { border-bottom:0; }
+  .tool-row code { font:12.5px ui-monospace,monospace; }
+  .tool-row .tag { margin-left:6px; }
+  .tool-row.bad code { color:var(--bad); }
+  /* 技能页：拖拽区 + 内联编辑器 */
+  .dropzone { margin-top:10px; border:1.5px dashed var(--line); border-radius:10px; padding:14px; text-align:center;
+    color:var(--muted); font-size:12.5px; transition:border-color .15s, background .15s; }
+  .dropzone.over { border-color:var(--accent); background:var(--bg); color:var(--fg); }
+  .skill-editor { margin-top:10px; display:flex; flex-direction:column; gap:8px; }
+  .skill-editor textarea { width:100%; min-height:340px; font:12.5px/1.55 ui-monospace,monospace; white-space:pre; }
+  .skill-editor .row { display:flex; gap:8px; align-items:center; }
   .composer { display:flex; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--card); }
   .composer textarea { flex:1; resize:none; max-height:140px; }
   .composer button { border:0; border-radius:10px; padding:0 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  /* 语音按钮：方的是麦克风，圆的是朗读开关 */
+  .composer .icon-btn { width:42px; padding:0; display:flex; align-items:center; justify-content:center;
+    background:var(--bg); color:var(--fg); border:1px solid var(--line); }
+  .composer .icon-btn svg { width:19px; height:19px; }
+  .composer .icon-btn.on { border-color:var(--accent); color:var(--accent); }
+  .composer .icon-btn.rec { background:var(--bad); border-color:var(--bad); color:#fff; animation:pulse 1.3s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow:0 0 0 8px rgba(220,38,38,.16); } }
+  .composer .icon-btn:disabled { opacity:.45; cursor:default; }
+  .voice-set { border-top:1px solid var(--line); background:var(--card); font-size:12px; color:var(--muted); }
+  .voice-set summary { padding:6px 12px; cursor:pointer; list-style:none; }
+  .voice-set summary::-webkit-details-marker { display:none; }
+  .voice-set summary::before { content:"▸ "; }
+  .voice-set[open] summary::before { content:"▾ "; }
+  .voice-set .body { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:0 12px 10px; }
+  .voice-set select { max-width:220px; font-size:12px; padding:4px 6px; }
+  .voice-set .v-state { margin-left:auto; }
 
   /* 资料整理 */
   .uploader { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:14px; }
@@ -120,6 +156,7 @@
 <header>
   <span class="dot" id="health"></span>
   <b>个人助理</b>
+  <span class="hint" id="health-info"></span>
   <span class="spacer"></span>
   <span id="tok-state"></span>
   <input class="token" id="token" placeholder="API_TOKEN" autocomplete="off">
@@ -133,7 +170,9 @@
   <a href="#/chat" data-nav="chat">对话</a>
   <a href="#/intake" data-nav="intake">资料整理</a>
   <a href="#/library" data-nav="library">资料浏览</a>
-  <div class="nav-hint">资料整理：上传目录或文件，后台分类分析。<br>资料浏览：按编号/分类/标签查，点进去可以问它。</div>
+  <a href="#/tools" data-nav="tools">工具</a>
+  <a href="#/skills" data-nav="skills">技能</a>
+  <div class="nav-hint">资料整理：上传目录或文件，后台分类分析。<br>资料浏览：按编号/分类/标签查，点进去可以问它。<br>工具：看模型能调哪些工具、MCP 有没有连上。<br>技能：按需加载的操作手册，导入后模型自己判断什么时候用。</div>
 </nav>
 
 <main>
@@ -141,9 +180,29 @@
   <section class="view" id="view-chat">
     <div id="log"></div>
     <form class="composer" id="form">
+      <button class="icon-btn" id="mic" type="button" title="点一下说话，说完停顿一秒自动发送">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <rect x="9" y="2.5" width="6" height="11" rx="3"></rect>
+          <path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8.5 21.5h7"></path>
+        </svg>
+      </button>
       <textarea id="input" rows="1" placeholder="问点什么，或 /do 让 DSH 干活…"></textarea>
+      <button class="icon-btn" id="speak-toggle" type="button" title="打开后，打字提问的回答也会念出来">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <path d="M4 9v6h3.5L13 19V5L7.5 9H4z"></path>
+          <path d="M17 9.5a4 4 0 0 1 0 5M19.5 7a7.5 7.5 0 0 1 0 10"></path>
+        </svg>
+      </button>
       <button id="send" type="submit">发送</button>
     </form>
+    <details class="voice-set" id="voice-set">
+      <summary>语音</summary>
+      <div class="body">
+        <label>麦克风 <select id="v-dev"></select></label>
+        <label>音色 <select id="v-voice"></select></label>
+        <span class="v-state" id="v-state"></span>
+      </div>
+    </details>
   </section>
 
   <!-- 资料整理 -->
@@ -237,12 +296,100 @@
       <span class="hint" id="e-msg"></span>
     </div>
   </section>
+
+  <!-- 工具 -->
+  <section class="view" id="view-tools">
+    <div class="page-head">
+      <h2>工具</h2>
+      <div class="hint">模型能调用哪些工具。MCP 服务器写在仓库根目录的 mcp_servers.json，改完点“重新加载”就行，不用重启容器。</div>
+    </div>
+    <div class="filters">
+      <button class="btn small" id="tools-reload">重新加载 MCP</button>
+      <span class="hint" id="tools-msg"></span>
+    </div>
+    <div class="panel" id="tools-builtin"><div class="empty">加载中…</div></div>
+    <div class="panel" id="tools-mcp"></div>
+
+    <details class="panel">
+      <summary style="cursor:pointer">编辑 MCP 配置（mcp_servers.json）</summary>
+      <div class="skill-editor">
+        <textarea id="mcp-text" spellcheck="false"></textarea>
+        <div class="row">
+          <button class="btn small" id="mcp-save">保存并重连</button>
+          <button class="btn ghost small" id="mcp-refetch">重新读取</button>
+          <span class="hint" id="mcp-msg"></span>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- 技能 -->
+  <section class="view" id="view-skills">
+    <div class="page-head">
+      <h2>技能</h2>
+      <div class="hint">技能是给模型看的“操作手册”：平时只把名字和一句说明给它，遇到对得上的任务才加载正文。</div>
+    </div>
+
+    <div class="panel">
+      <div class="filters" style="margin:0">
+        <button class="btn" id="skill-new">＋ 新建技能</button>
+        <label class="btn ghost">导入 zip<input id="skill-zip" type="file" accept=".zip,.md" hidden></label>
+        <label class="btn ghost">导入目录<input id="skill-dir" type="file" webkitdirectory directory multiple hidden></label>
+        <button class="btn ghost small" id="skills-refresh">刷新</button>
+        <span class="hint" id="skills-msg"></span>
+      </div>
+      <div class="dropzone" id="skills-drop">也可以把 zip、SKILL.md 或整个技能目录拖到这里</div>
+
+      <div id="skill-new-form" class="hidden" style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
+        <input class="input" id="skill-new-name" placeholder="名字（英文小写、- 分隔，例如 meeting-notes）">
+        <input class="input" id="skill-new-desc" placeholder="一句话说明：什么情况下该用它（模型靠这句话判断要不要加载）">
+        <div>
+          <button class="btn small" id="skill-new-save">创建</button>
+          <button class="btn ghost small" id="skill-new-cancel">取消</button>
+          <span class="hint" id="skill-new-msg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" id="skills-list"><div class="empty">加载中…</div></div>
+  </section>
 </main>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const CATS = { paper: "论文", solution: "方案/白皮书", standard: "标准规范", other: "其他" };
 const STATUS = { ready: "已入库", processing: "处理中", failed: "失败" };
+
+/* 页面上的 JS 出错时，别静默留白：上报到服务端日志，同时在面板里显示出来。
+   远端机器的浏览器看不到控制台，没有这个就只能靠猜。 */
+const _errSeen = new Set();
+function reportClient(where, err) {
+  const text = `${where}: ${(err && (err.stack || err.message)) || err}`;
+  if (_errSeen.size < 8 && !_errSeen.has(text)) {
+    _errSeen.add(text);
+    try {
+      fetch("/debug/client", {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify({ text: text.slice(0, 1500), ua: navigator.userAgent, href: location.href }),
+      }).catch(() => {});
+    } catch (e) { /* 上报本身失败就算了 */ }
+  }
+}
+window.addEventListener("error", (e) => reportClient("window.error", e.error || e.message));
+window.addEventListener("unhandledrejection", (e) => reportClient("promise", e.reason));
+
+/* 渲染函数崩了就把错误显示在它自己的面板里，别留一片空白 */
+function safeRender(label, boxId, fn) {
+  Promise.resolve().then(fn).catch((err) => {
+    reportClient(label, err);
+    const box = $(boxId);
+    if (box) {
+      box.innerHTML = '<div class="empty">渲染失败：' + esc(String((err && err.message) || err))
+        + "（详情已记录到服务端日志）</div>";
+    }
+  });
+}
 
 const state = {
   token: localStorage.getItem("pa_token") || "",
@@ -337,7 +484,7 @@ function looksChinese(d) {
   return /中文|中译|译本|简体|translated/i.test(name);
 }
 function fmtTime(iso) { return iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : ""; }
-function bubble(container, role, text, meta, cites) {
+function bubble(container, role, text, meta, cites, tools) {
   const el = document.createElement("div");
   el.className = "msg " + (role === "user" ? "user" : "bot");
   el.textContent = text;
@@ -353,9 +500,31 @@ function bubble(container, role, text, meta, cites) {
     c.textContent = cites.map((x) => `[${x.n}] ${x.heading || ""}${x.page ? " p." + x.page : ""}`).join("  ");
     el.appendChild(c);
   }
+  if (tools && tools.length) el.appendChild(toolBox(tools));
   container.appendChild(el);
   container.scrollTop = container.scrollHeight;
   return el;
+}
+/* 工具调用记录。默认收起：正常聊天不该被它干扰，但要能一眼看出
+   "这句话是查了资料库才说的"还是"模型自己编的"。 */
+function toolBox(items) {
+  const box = document.createElement("details");
+  box.className = "toolbox";
+  const sum = document.createElement("summary");
+  const names = items.map((t) => t.name);
+  const bad = items.filter((t) => !t.ok).length;
+  sum.textContent = `用了 ${items.length} 个工具：${names.join("、")}${bad ? `（${bad} 个失败）` : ""}`;
+  box.appendChild(sum);
+  items.forEach((t) => {
+    const row = document.createElement("div");
+    row.className = "tool-call";
+    const args = JSON.stringify(t.args || {});
+    row.textContent = `${t.ok ? "✓" : "✗"} ${t.name}(${args === "{}" ? "" : args})  ${t.ms}ms`
+      + (t.source === "mcp" ? `  [MCP ${t.server}]` : "")
+      + (t.preview ? `\n${t.preview}` : "");
+    box.appendChild(row);
+  });
+  return box;
 }
 function autoGrow(el) {
   el.addEventListener("input", () => {
@@ -365,7 +534,7 @@ function autoGrow(el) {
 }
 
 /* ---------------- 路由 ---------------- */
-const VIEWS = ["chat", "intake", "library", "doc"];
+const VIEWS = ["chat", "intake", "library", "doc", "tools", "skills"];
 function showView(name) {
   VIEWS.forEach((v) => $("view-" + v).classList.toggle("active", v === name));
   document.querySelectorAll("nav a").forEach((a) => {
@@ -381,11 +550,57 @@ function route() {
     loadDoc(decodeURIComponent(parts[1]));
     return;
   }
-  showView(view === "chat" || view === "intake" || view === "library" ? view : "chat");
+  showView(view === "chat" || view === "intake" || view === "library" || view === "tools" || view === "skills" ? view : "chat");
   if (view === "intake") renderIntake();
   if (view === "library") renderLibrary();
+  if (view === "tools") safeRender("工具页", "tools-builtin", renderTools);
+  if (view === "skills") safeRender("技能页", "skills-list", renderSkills);
+  setTimeout(() => reportRoute(view), 1500);
 }
 window.addEventListener("hashchange", route);
+
+/* 诊断："点了菜单但页面是空的"这种问题，远端看不到控制台。
+   这里把视图状态和面板尺寸报给服务端，同时兜底把原始数据直接铺在面板上。
+   只在"该有内容却是空面板"时上报，不会刷屏。 */
+function reportRoute(view) {
+  try {
+    const active = [...document.querySelectorAll(".view.active")].map((el) => el.id);
+    const panelId = view === "tools" ? "tools-builtin" : view === "skills" ? "skills-list" : "";
+    const el = panelId ? $(panelId) : null;
+    const children = el ? el.children.length : -1;
+    if (!panelId || children !== 0 || !el) {
+      if (!panelId && !active.length) {
+        fetch("/debug/client", {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+          body: JSON.stringify({ text: `route=${view} 没有任何 active 视图`, ua: navigator.userAgent, href: location.href }),
+        }).catch(() => {});
+      }
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const data = view === "tools" ? window.__toolsData : window.__skillsData;
+    fetch("/debug/client", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({
+        text: `route=${view} active=[${active.join(",")}] ${panelId} children=0 `
+          + `box=${Math.round(rect.width)}x${Math.round(rect.height)} top=${Math.round(rect.top)} `
+          + `win=${window.innerWidth}x${window.innerHeight} data=${data ? "有" : "没有"}`,
+        ua: navigator.userAgent,
+        href: location.href,
+      }),
+    }).catch(() => {});
+    // 兜底：面板没内容就把原始数据铺出来，至少能用
+    if (data) {
+      el.innerHTML = '<div class="empty">这块没渲染出来，先把原始数据给你（详情已记到服务端日志）：</div>';
+      const pre = document.createElement("pre");
+      pre.className = "doc-text";
+      pre.textContent = JSON.stringify(data, null, 2).slice(0, 4000);
+      el.appendChild(pre);
+    }
+  } catch (e) { /* 诊断本身失败就算了 */ }
+}
 
 /* ---------------- 健康检查 ---------------- */
 async function health() {
@@ -394,10 +609,293 @@ async function health() {
     const d = await r.json();
     $("health").className = "dot " + (d.ok ? "ok" : "bad");
     $("health").title = JSON.stringify(d);
+    // 头部显示"服务端认为有几个工具/技能"：页面空的时候，一眼能分出是没数据还是没渲染
+    const info = $("health-info");
+    if (info) {
+      const tools = d.tools == null ? "?" : d.tools;
+      const skills = d.skills == null ? "?" : d.skills;
+      info.textContent = `工具 ${tools} · 技能 ${skills}`;
+    }
   } catch (e) { $("health").className = "dot bad"; }
 }
 health();
 setInterval(health, 30000);
+
+/* ---------------- 语音（就在对话页里，不再单开窗口） ---------------- */
+const voice = {
+  stream: null, ctx: null, node: null, src: null, chunks: [],
+  rate: 16000, startedAt: 0, speechSeen: false, silenceMs: 0,
+  recording: false, busy: false,
+  deviceId: localStorage.getItem("pa_mic") || "",
+  voiceName: localStorage.getItem("pa_voice") || "",
+  autoSpeak: localStorage.getItem("pa_autospeak") === "1",
+  lastByVoice: false,
+  audio: new Audio(), url: null, placeholder: "",
+};
+
+function vSay(text) { $("v-state").textContent = text || ""; }
+function vTimeout(promise, ms) {
+  return Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error("等待超时")), ms))]);
+}
+/* 念之前去掉 markdown 符号，否则会听到"星号星号" */
+function cleanForSpeech(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, "。")
+    .replace(/[#*_`>]/g, "")
+    .replace(/\[(\d+)\]/g, "")
+    .replace(/\n{2,}/g, "。")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function voiceInit() {
+  voice.placeholder = $("input").placeholder;
+  try {
+    const d = await (await fetch("/voice/voices", { headers: authHeaders() })).json();
+    const zh = (d.voices || []).filter((v) => /^zh/i.test(v.lang || ""));
+    const list = zh.length ? zh : (d.voices || []);
+    const sel = $("v-voice");
+    sel.innerHTML = "";
+    list.forEach((v) => {
+      const o = document.createElement("option");
+      o.value = v.name;
+      o.textContent = v.name + " · " + v.lang;
+      sel.append(o);
+    });
+    const prefer = ["Tingting", "婷婷", "Meijia", "美佳"];
+    const pick = (voice.voiceName && list.some((v) => v.name === voice.voiceName))
+      ? voice.voiceName
+      : ((list.find((v) => prefer.some((p) => (v.name || "").includes(p))) || list[0] || {}).name || "");
+    if (pick) { sel.value = pick; voice.voiceName = pick; }
+  } catch (e) { /* 语音服务没开，下拉框留空即可，不影响打字 */ }
+
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    const ins = all.filter((d) => d.kind === "audioinput");
+    const sel = $("v-dev");
+    sel.innerHTML = "";
+    ins.forEach((d) => {
+      const o = document.createElement("option");
+      o.value = d.deviceId;
+      o.textContent = d.label || "麦克风";
+      sel.append(o);
+    });
+    const jabra = ins.find((d) => /jabra|speak/i.test(d.label || ""));
+    const want = voice.deviceId || (jabra ? jabra.deviceId : "");
+    if (want && ins.some((d) => d.deviceId === want)) sel.value = want;
+    voice.deviceId = sel.value;
+  } catch (e) {}
+  $("speak-toggle").classList.toggle("on", voice.autoSpeak);
+}
+
+async function startRec() {
+  if (voice.recording || voice.busy) return;
+  if (voice.audio && !voice.audio.paused) stopSpeak();
+  try {
+    if (!voice.stream) {
+      voice.stream = await vTimeout(navigator.mediaDevices.getUserMedia({
+        audio: Object.assign(
+          // 浏览器的降噪/自动增益对识别是负作用：它会把 "上传" 里 sh/ch 这种
+          // 高频擦音削掉，模型就听不清了。Jabra 自己有硬件降噪，
+          // 而我们是半双工（说话时不放音），不需要浏览器的回声消除。
+          { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          voice.deviceId ? { deviceId: { exact: voice.deviceId } } : {}
+        ),
+      }), 10000);
+    }
+    // 第一次拿到权限后设备名才有值，这时候重刷一次下拉框（否则全是"麦克风"）
+    if (!voice.listed) {
+      voice.listed = true;
+      voiceInit().catch(() => {});
+    }
+  } catch (err) {
+    const waiting = /超时/.test(err.message);
+    bubble($("log"), "bot", waiting
+      ? "还没拿到麦克风。看 Mac 屏幕上有没有「Chrome 想使用麦克风」的对话框点允许；"
+        + "或者到 系统设置 → 隐私与安全性 → 麦克风 把 Chrome 勾上。"
+      : "拿不到麦克风：" + err.message);
+    vSay(waiting ? "等麦克风授权" : "麦克风不可用");
+    return;
+  }
+
+  voice.ctx = voice.ctx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  if (voice.ctx.state === "suspended") await vTimeout(voice.ctx.resume(), 3000).catch(() => {});
+  voice.rate = voice.ctx.sampleRate;
+
+  voice.src = voice.ctx.createMediaStreamSource(voice.stream);
+  voice.chunks = [];
+  voice.startedAt = performance.now();
+  voice.speechSeen = false;
+  voice.silenceMs = 0;
+
+  const onSamples = (data) => {
+    voice.chunks.push(new Float32Array(data));
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    if (rms > 0.015) { voice.speechSeen = true; voice.silenceMs = 0; }
+    else if (voice.speechSeen) { voice.silenceMs += (data.length / voice.rate) * 1000; }
+    // 说完停顿 1.5 秒自动收尾。1 秒太急，句子中间稍微一顿就被截断。
+    if (voice.speechSeen && voice.silenceMs > 1500) finishRec();
+    if (performance.now() - voice.startedAt > 60000) finishRec();
+  };
+
+  // 优先用 AudioWorklet：它跑在音频线程上，主线程再忙也不会丢缓冲。
+  // ScriptProcessor 在主线程，处理请求/渲染时掉的正是句子里那几个音节，
+  // 表现就是"上传"这类词凭空消失。
+  let usedWorklet = false;
+  if (voice.ctx.audioWorklet) {
+    try {
+      if (!voice.ctx.__paWorklet) {
+        const code = `class PARecorder extends AudioWorkletProcessor {
+          process(inputs) {
+            const input = inputs[0];
+            if (input && input[0]) this.port.postMessage(input[0].slice(0));
+            return true;
+          }
+        }
+        registerProcessor("pa-recorder", PARecorder);`;
+        const url = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+        await voice.ctx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+        voice.ctx.__paWorklet = true;
+      }
+      voice.node = new AudioWorkletNode(voice.ctx, "pa-recorder");
+      voice.node.port.onmessage = (ev) => onSamples(ev.data);
+      voice.sink = voice.ctx.createGain();
+      voice.sink.gain.value = 0;          // 只为让图连到输出，不出声
+      voice.src.connect(voice.node);
+      voice.node.connect(voice.sink);
+      voice.sink.connect(voice.ctx.destination);
+      usedWorklet = true;
+    } catch (err) {
+      usedWorklet = false;
+    }
+  }
+  if (!usedWorklet) {
+    voice.node = voice.ctx.createScriptProcessor(1024, 1, 1);
+    voice.node.onaudioprocess = (ev) => onSamples(ev.inputBuffer.getChannelData(0).slice(0));
+    voice.src.connect(voice.node);
+    voice.node.connect(voice.ctx.destination);
+  } else {
+    // 保险：Worklet 要是没真的送数据（某些浏览器/权限状态下会静默不触发），
+    // 250ms 内没收到采样就退回 ScriptProcessor，别录出一段空音频。
+    await new Promise((r) => setTimeout(r, 250));
+    if (!voice.chunks.length) {
+      try { voice.node.disconnect(); if (voice.sink) voice.sink.disconnect(); } catch (e) {}
+      voice.node = voice.ctx.createScriptProcessor(1024, 1, 1);
+      voice.node.onaudioprocess = (ev) => onSamples(ev.inputBuffer.getChannelData(0).slice(0));
+      voice.src.connect(voice.node);
+      voice.node.connect(voice.ctx.destination);
+      usedWorklet = false;
+    }
+  }
+
+  voice.recording = true;
+  $("mic").classList.add("rec");
+  $("input").placeholder = "在听…说完停一下，自动发送";
+  vSay("在听…" + (usedWorklet ? "" : "（兼容模式）"));
+}
+
+function encodeWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, samples.length * 2, true);
+  let o = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    o += 2;
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+async function finishRec() {
+  if (!voice.recording) return;
+  voice.recording = false;
+  $("mic").classList.remove("rec");
+  if (voice.node) {
+    try { voice.src.disconnect(); voice.node.disconnect(); } catch (e) {}
+    if (voice.sink) { try { voice.sink.disconnect(); } catch (e) {} voice.sink = null; }
+    if (voice.node.port) voice.node.port.onmessage = null;
+    voice.node = null;
+  }
+  $("input").placeholder = voice.placeholder;
+
+  const total = voice.chunks.reduce((a, c) => a + c.length, 0);
+  const seconds = total / voice.rate;
+  if (seconds < 0.4) {
+    voice.chunks = [];
+    vSay("太短了，再说一次");
+    return;
+  }
+  const merged = new Float32Array(total);
+  let off = 0;
+  for (const c of voice.chunks) { merged.set(c, off); off += c.length; }
+  voice.chunks = [];
+  const wav = encodeWav(merged, voice.rate);
+
+  voice.busy = true;
+  $("mic").disabled = true;
+  vSay("识别中…");
+  try {
+    const res = await fetch("/voice/asr", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "audio/wav" }, authHeaders()),
+      body: wav,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+    const text = (data.text || "").trim();
+    if (!text) { vSay("没听清，再试一次"); return; }
+    vSay("");
+    // 走和打字完全一样的发送路径，省得两套逻辑
+    voice.lastByVoice = true;
+    $("input").value = text;
+    $("form").dispatchEvent(new Event("submit", { cancelable: true }));
+  } catch (err) {
+    bubble($("log"), "bot", "语音识别失败：" + err.message);
+    vSay("识别失败");
+  } finally {
+    voice.busy = false;
+    $("mic").disabled = false;
+  }
+}
+
+function stopSpeak() {
+  try { voice.audio.pause(); voice.audio.currentTime = 0; } catch (e) {}
+  vSay("");
+}
+
+async function speakText(text) {
+  const clean = cleanForSpeech(text);
+  if (!clean) return;
+  try {
+    const res = await fetch("/voice/tts", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({ text: clean.slice(0, 1500), voice: voice.voiceName }),
+    });
+    if (!res.ok) {
+      let d = `HTTP ${res.status}`;
+      try { d = (await res.json()).detail || d; } catch (e) {}
+      throw new Error(d);
+    }
+    const blob = await res.blob();
+    if (voice.url) URL.revokeObjectURL(voice.url);
+    voice.url = URL.createObjectURL(blob);
+    voice.audio.src = voice.url;
+    vSay("朗读中…（点麦克风可打断）");
+    voice.audio.onended = () => { if (!voice.recording) vSay(""); };
+    await voice.audio.play();
+  } catch (err) {
+    vSay("朗读不可用：" + String(err.message).slice(0, 40));
+  }
+}
 
 /* ---------------- 对话页 ---------------- */
 let chatBound = false;
@@ -406,6 +904,29 @@ function bindChat() {
   chatBound = true;
   const input = $("input");
   autoGrow(input);
+  voiceInit();
+
+  $("mic").addEventListener("click", () => {
+    if (voice.recording) { finishRec(); return; }
+    startRec();
+  });
+  $("speak-toggle").addEventListener("click", () => {
+    voice.autoSpeak = !voice.autoSpeak;
+    localStorage.setItem("pa_autospeak", voice.autoSpeak ? "1" : "0");
+    $("speak-toggle").classList.toggle("on", voice.autoSpeak);
+    if (!voice.autoSpeak) stopSpeak();
+    else vSay("打字提问的回答也会念出来");
+  });
+  $("v-dev").addEventListener("change", () => {
+    voice.deviceId = $("v-dev").value;
+    localStorage.setItem("pa_mic", voice.deviceId);
+    if (voice.stream) { voice.stream.getTracks().forEach((t) => t.stop()); voice.stream = null; }
+  });
+  $("v-voice").addEventListener("change", () => {
+    voice.voiceName = $("v-voice").value;
+    localStorage.setItem("pa_voice", voice.voiceName);
+  });
+
   $("form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = input.value.trim();
@@ -422,15 +943,566 @@ function bindChat() {
       });
       pending.remove();
       bubble($("log"), "bot", data.answer,
-        `${data.route} · ${data.reason}${data.degraded ? " · 降级" : ""}`, data.citations);
+        `${data.route} · ${data.reason}${data.degraded ? " · 降级" : ""}`, data.citations, data.tool_calls);
+      // 语音问的、或者打开了朗读开关，就把回答念出来
+      if (voice.lastByVoice || voice.autoSpeak) speakText(data.answer);
     } catch (err) {
       pending.remove();
       bubble($("log"), "bot", "出错了：" + err.message);
     } finally {
+      voice.lastByVoice = false;
       $("send").disabled = false;
       input.focus();
     }
   });
+}
+
+/* ---------------- 工具 ---------------- */
+function toolRow(item) {
+  const row = document.createElement("div");
+  row.className = "tool-row";
+  const head = document.createElement("div");
+  const code = document.createElement("code");
+  code.textContent = item.name;
+  head.appendChild(code);
+  if (item.server) {
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = "MCP · " + item.server;
+    head.appendChild(tag);
+  }
+  // 无必填参数的工具给个"试一下"：接新 MCP 服务器时，比问模型快得多
+  if (!(item.required || []).length) {
+    const btn = document.createElement("button");
+    btn.className = "btn ghost small";
+    btn.style.marginLeft = "8px";
+    btn.textContent = "试一下";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const out = document.createElement("div");
+      out.className = "tool-call";
+      out.textContent = "调用中…";
+      row.appendChild(out);
+      try {
+        const r = await api("/tools/call", { method: "POST", body: JSON.stringify({ name: item.name, args: {} }) });
+        out.textContent = `${r.ok ? "✓" : "✗"} ${r.ms}ms\n${r.text}`;
+      } catch (err) {
+        out.textContent = "✗ " + err.message;
+      } finally { btn.disabled = false; row.classList.add("done"); }
+    });
+    head.appendChild(btn);
+  }
+  row.appendChild(head);
+  const desc = document.createElement("div");
+  desc.className = "t-sub";
+  desc.textContent = item.description || "（没有说明）";
+  row.appendChild(desc);
+  if ((item.params || []).length) {
+    const p = document.createElement("div");
+    p.className = "t-sub";
+    p.textContent = "参数：" + item.params.map((x) => x.name + (x.type === "string" ? "" : ":" + x.type)).join("、");
+    row.appendChild(p);
+  }
+  return row;
+}
+
+async function renderTools() {
+  if (!$("tools-reload").dataset.bound) {
+    $("tools-reload").dataset.bound = "1";
+    $("tools-reload").addEventListener("click", async () => {
+      $("tools-msg").textContent = "重新连接中…";
+      try {
+        const r = await api("/mcp/reload", { method: "POST" });
+        $("tools-msg").textContent = (r.warnings && r.warnings.length) ? r.warnings.join("；") : "已重新加载";
+      } catch (err) {
+        $("tools-msg").textContent = "重新加载失败：" + err.message;
+      }
+      renderTools();
+    });
+
+    // MCP 配置编辑：加一个服务器不用去终端改文件
+    const loadConfig = async () => {
+      try {
+        const c = await api("/mcp/config");
+        $("mcp-text").value = c.text;
+        $("mcp-msg").textContent = c.path;
+      } catch (err) {
+        $("mcp-msg").textContent = "读取配置失败：" + err.message;
+      }
+    };
+    loadConfig();
+    $("mcp-refetch").addEventListener("click", loadConfig);
+    $("mcp-save").addEventListener("click", async () => {
+      $("mcp-msg").textContent = "保存中…";
+      try {
+        const r = await api("/mcp/config", {
+          method: "PUT", body: JSON.stringify({ text: $("mcp-text").value }),
+        });
+        const up = (r.servers || []).filter((s) => s.connected).length;
+        $("mcp-msg").textContent = `已保存，${up}/${(r.servers || []).length} 个服务器连上`
+          + ((r.warnings || []).length ? "；" + r.warnings.join("；") : "");
+        renderTools();
+      } catch (err) {
+        $("mcp-msg").textContent = "保存失败：" + err.message;
+      }
+    });
+  }
+  const builtinBox = $("tools-builtin");
+  const mcpBox = $("tools-mcp");
+  builtinBox.innerHTML = '<div class="empty">加载中…</div>';
+  mcpBox.innerHTML = "";
+  let data;
+  try {
+    data = await api("/tools");
+  } catch (err) {
+    builtinBox.innerHTML = '<div class="empty">读取失败：' + esc(err.message) + "</div>";
+    return;
+  }
+  window.__toolsData = data;
+
+  const mine = data.tools.filter((t) => t.source !== "mcp");
+  builtinBox.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "job-head";
+  head.textContent = `内置工具 · ${mine.length} 个`;
+  builtinBox.appendChild(head);
+  if (!data.enabled) {
+    const warn = document.createElement("div");
+    warn.className = "hint";
+    warn.textContent = "工具总开关是关的（TOOLS_ENABLED=false），模型不会收到任何工具。";
+    builtinBox.appendChild(warn);
+  }
+  mine.forEach((t) => builtinBox.appendChild(toolRow(t)));
+
+  const mcp = data.mcp;
+  const title = document.createElement("div");
+  title.className = "job-head";
+  title.textContent = `MCP 服务器 · ${mcp.servers.length} 个`;
+  mcpBox.appendChild(title);
+
+  const conf = document.createElement("div");
+  conf.className = "hint";
+  conf.textContent = `配置文件：${mcp.config}` + (mcp.enabled ? "" : "（MCP_ENABLED=false，已停用）");
+  mcpBox.appendChild(conf);
+
+  if (!mcp.servers.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "没有启用的服务器。打开 mcp_servers.json，把某个服务器的 enabled 改成 true，再点上面的“重新加载”。";
+    mcpBox.appendChild(empty);
+  }
+  mcp.servers.forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "tool-row" + (s.connected ? "" : " bad");
+    const line = document.createElement("div");
+    const dot = document.createElement("span");
+    dot.className = "dot " + (s.connected ? "ok" : "bad");
+    dot.style.display = "inline-block";
+    dot.style.marginRight = "6px";
+    line.appendChild(dot);
+    const name = document.createElement("code");
+    name.textContent = s.name;
+    line.appendChild(name);
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = s.transport === "http" ? "HTTP" : "stdio";
+    line.appendChild(tag);
+    row.appendChild(line);
+
+    const detail = document.createElement("div");
+    detail.className = "t-sub";
+    detail.textContent = s.connected
+      ? `${s.server || s.name} ${s.version || ""} · 协议 ${s.protocol || "?"} · ${s.tools.length} 个工具：${s.tools.join("、") || "（无）"}`
+      : (s.error || "未连接");
+    row.appendChild(detail);
+
+    if (s.target) {
+      const target = document.createElement("div");
+      target.className = "t-sub";
+      target.textContent = "→ " + s.target;
+      row.appendChild(target);
+    }
+    // 服务器连上了但工具是空的：多半是 tools/list 没实现，或 allowedTools 过滤掉了
+    if (s.connected && !s.tools.length) {
+      const warn = document.createElement("div");
+      warn.className = "hint";
+      warn.textContent = "连上了但没暴露工具：检查服务器是否实现了 tools/list，或 allowedTools 是否把工具全过滤了。";
+      row.appendChild(warn);
+    }
+    mcpBox.appendChild(row);
+  });
+
+  (mcp.warnings || []).forEach((w) => {
+    const line = document.createElement("div");
+    line.className = "hint";
+    line.textContent = "⚠ " + w;
+    mcpBox.appendChild(line);
+  });
+}
+
+/* ---------------- 技能 ---------------- */
+let pendingEdit = "";
+
+function relOf(file) {
+  return file.webkitRelativePath || file.name;
+}
+
+/* 统一成 [{file, rel}]：拖拽进来的是 entry，选择框里是 File */
+function normalizeItems(items) {
+  return (items || [])
+    .map((x) => (x && x.file ? x : { file: x, rel: relOf(x) }))
+    .filter((x) => x && x.file);
+}
+
+async function importSkills(items) {
+  const list = normalizeItems(items);
+  if (!list.length) return;
+  const msg = $("skills-msg");
+  msg.textContent = `导入中（${list.length} 个文件）…`;
+  const form = new FormData();
+  const rels = [];
+  for (const { file, rel } of list) {
+    rels.push(rel);
+    form.append("files", file, rel);
+  }
+  // 有些浏览器会把 multipart filename 里的目录剥掉，用 paths 兜底
+  form.append("paths", JSON.stringify(rels));
+  try {
+    const r = await api("/skills/import", { method: "POST", body: form });
+    const ok = (r.imported || []).map((x) => x.name).join("、");
+    const bad = (r.failed || []).map((x) => `${x.name}：${x.error}`).join("；");
+    msg.textContent = [ok ? `已导入 ${ok}` : "", bad ? `失败：${bad}` : ""].filter(Boolean).join("｜") || "没有识别到技能";
+    if ((r.imported || []).length === 1) pendingEdit = r.imported[0].name;
+  } catch (err) {
+    msg.textContent = "导入失败：" + err.message;
+  }
+  renderSkills();
+}
+
+/* 拖拽：目录要一层层读（webkitGetAsEntry），普通文件直接拿 */
+function walkEntry(entry, prefix, out) {
+  return new Promise((resolve) => {
+    if (entry.isFile) {
+      entry.file(
+        (f) => { out.push({ file: f, rel: prefix + entry.name }); resolve(); },
+        () => resolve()
+      );
+      return;
+    }
+    const reader = entry.createReader();
+    const readBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch.length) { resolve(); return; }
+          Promise.all(batch.map((e) => walkEntry(e, prefix + entry.name + "/", out))).then(readBatch);
+        },
+        () => resolve()
+      );
+    };
+    readBatch();
+  });
+}
+
+async function entriesFromDrop(dt) {
+  const out = [];
+  const items = dt.items ? [...dt.items] : [];
+  if (!items.length) return [...(dt.files || [])];
+  const tasks = [];
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
+    if (entry) tasks.push(walkEntry(entry, "", out));
+    else {
+      const f = item.getAsFile();
+      if (f) out.push({ file: f, rel: f.name });
+    }
+  }
+  await Promise.all(tasks);
+  return out;
+}
+
+function skillEditor(row, s) {
+  const box = document.createElement("div");
+  box.className = "skill-editor";
+  const ta = document.createElement("textarea");
+  ta.className = "input";
+  const bar = document.createElement("div");
+  bar.className = "row";
+  const save = document.createElement("button");
+  save.className = "btn small";
+  save.textContent = "保存";
+  const cancel = document.createElement("button");
+  cancel.className = "btn ghost small";
+  cancel.textContent = "取消";
+  const note = document.createElement("span");
+  note.className = "hint";
+  note.textContent = "改完保存立刻生效：下一次问答就用新的说明。";
+  bar.append(save, cancel, note);
+  box.append(ta, bar);
+
+  api(`/skills/${encodeURIComponent(s.name)}`).then((d) => {
+    ta.value = d.raw != null ? d.raw : d.body;
+    ta.style.height = Math.min(ta.scrollHeight + 24, 540) + "px";
+    ta.focus();
+  }).catch((err) => { note.textContent = "读取失败：" + err.message; });
+
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    note.textContent = "保存中…";
+    try {
+      const r = await api(`/skills/${encodeURIComponent(s.name)}`, {
+        method: "PUT", body: JSON.stringify({ body: ta.value }),
+      });
+      $("skills-msg").textContent = r.renamed ? `已保存，并改名为 ${r.name}` : `已保存 ${r.name}`;
+      renderSkills();
+    } catch (err) {
+      note.textContent = "保存失败：" + err.message;
+      save.disabled = false;
+    }
+  });
+  cancel.addEventListener("click", () => box.remove());
+  return box;
+}
+
+function skillRow(s) {
+  const row = document.createElement("div");
+  row.className = "tool-row" + (s.error ? " bad" : "");
+  row.dataset.name = s.name;
+  const head = document.createElement("div");
+  head.style.display = "flex";
+  head.style.alignItems = "center";
+  head.style.gap = "8px";
+
+  // 停用 = 从系统提示的清单里拿掉，但目录还留着。装多了又不想删的时候用
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = s.enabled;
+  box.title = s.enabled ? "已启用，点击停用" : "已停用，点击启用";
+  box.addEventListener("change", async () => {
+    try {
+      await api(`/skills/${encodeURIComponent(s.name)}/toggle`, {
+        method: "POST", body: JSON.stringify({ enabled: box.checked }),
+      });
+      $("skills-msg").textContent = box.checked ? `已启用 ${s.name}` : `已停用 ${s.name}`;
+    } catch (err) {
+      box.checked = !box.checked;
+      $("skills-msg").textContent = "切换失败：" + err.message;
+    }
+  });
+  head.appendChild(box);
+
+  const code = document.createElement("code");
+  code.textContent = s.name;
+  head.appendChild(code);
+  if (s.version) {
+    const t = document.createElement("span");
+    t.className = "tag";
+    t.textContent = "v" + s.version;
+    head.appendChild(t);
+  }
+  if ((s.allowed_tools || []).length) {
+    const t = document.createElement("span");
+    t.className = "tag";
+    t.textContent = "用到 " + s.allowed_tools.join("/");
+    head.appendChild(t);
+  }
+
+  const spacer = document.createElement("span");
+  spacer.style.flex = "1";
+  head.appendChild(spacer);
+
+  const edit = document.createElement("button");
+  edit.className = "btn small btn-edit";
+  edit.textContent = "编辑";
+  head.appendChild(edit);
+  const view = document.createElement("button");
+  view.className = "btn ghost small";
+  view.textContent = "查看";
+  head.appendChild(view);
+  const del = document.createElement("button");
+  del.className = "btn ghost small";
+  del.textContent = "删除";
+  head.appendChild(del);
+  row.appendChild(head);
+
+  const desc = document.createElement("div");
+  desc.className = "t-sub";
+  desc.textContent = s.description;
+  row.appendChild(desc);
+
+  const meta = document.createElement("div");
+  meta.className = "t-sub";
+  meta.textContent = `${(s.files || []).length} 个自带文件 · 正文 ${s.body_chars} 字`
+    + (s.error ? ` · ⚠ ${s.error}` : "");
+  row.appendChild(meta);
+
+  if ((s.files || []).length) {
+    const files = document.createElement("div");
+    files.className = "t-sub";
+    files.textContent = "自带文件：" + s.files.join("、");
+    row.appendChild(files);
+  }
+
+  let editor = null;
+  edit.addEventListener("click", () => {
+    if (editor) { editor.remove(); editor = null; return; }
+    editor = skillEditor(row, s);
+    row.appendChild(editor);
+  });
+
+  let shown = null;
+  view.addEventListener("click", async () => {
+    if (shown) { shown.remove(); shown = null; return; }
+    try {
+      const d = await api(`/skills/${encodeURIComponent(s.name)}`);
+      shown = document.createElement("pre");
+      shown.className = "doc-text";
+      shown.style.maxHeight = "42vh";
+      shown.textContent = d.raw != null ? d.raw : d.body;
+      row.appendChild(shown);
+    } catch (err) {
+      $("skills-msg").textContent = "读取失败：" + err.message;
+    }
+  });
+
+  del.addEventListener("click", async () => {
+    if (!confirm(`删除技能「${s.name}」？目录会从磁盘上删掉，不可撤销。`)) return;
+    try {
+      await api(`/skills/${encodeURIComponent(s.name)}`, { method: "DELETE" });
+      $("skills-msg").textContent = `已删除 ${s.name}`;
+      renderSkills();
+    } catch (err) {
+      $("skills-msg").textContent = "删除失败：" + err.message;
+    }
+  });
+
+  return row;
+}
+
+async function renderSkills() {
+  if (!$("skills-refresh").dataset.bound) {
+    $("skills-refresh").dataset.bound = "1";
+    $("skills-refresh").addEventListener("click", () => renderSkills());
+    $("skill-zip").addEventListener("change", (e) => {
+      importSkills([...e.target.files]);
+      e.target.value = "";
+    });
+    $("skill-dir").addEventListener("change", (e) => {
+      importSkills([...e.target.files]);
+      e.target.value = "";
+    });
+
+    // 新建
+    $("skill-new").addEventListener("click", () => {
+      $("skill-new-form").classList.toggle("hidden");
+      if (!$("skill-new-form").classList.contains("hidden")) $("skill-new-name").focus();
+    });
+    $("skill-new-cancel").addEventListener("click", () => {
+      $("skill-new-form").classList.add("hidden");
+      $("skill-new-msg").textContent = "";
+    });
+    $("skill-new-save").addEventListener("click", async () => {
+      const name = $("skill-new-name").value.trim();
+      const description = $("skill-new-desc").value.trim();
+      const msg = $("skill-new-msg");
+      if (!name || !description) {
+        msg.textContent = "名字和说明都要填（说明是模型判断要不要加载它的唯一依据）";
+        return;
+      }
+      msg.textContent = "创建中…";
+      try {
+        const r = await api("/skills", {
+          method: "POST", body: JSON.stringify({ name, description }),
+        });
+        $("skill-new-name").value = "";
+        $("skill-new-desc").value = "";
+        $("skill-new-form").classList.add("hidden");
+        msg.textContent = "";
+        $("skills-msg").textContent = `已创建 ${r.name}，正在打开编辑器…`;
+        pendingEdit = r.name;
+        renderSkills();
+      } catch (err) {
+        msg.textContent = "创建失败：" + err.message;
+      }
+    });
+
+    // 拖拽导入
+    const drop = $("skills-drop");
+    ["dragenter", "dragover"].forEach((evt) =>
+      drop.addEventListener(evt, (e) => {
+        e.preventDefault();
+        drop.classList.add("over");
+      })
+    );
+    ["dragleave", "dragend"].forEach((evt) =>
+      drop.addEventListener(evt, () => drop.classList.remove("over"))
+    );
+    drop.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      drop.classList.remove("over");
+      try {
+        const items = await entriesFromDrop(e.dataTransfer);
+        if (!items.length) {
+          $("skills-msg").textContent = "没读到文件";
+          return;
+        }
+        await importSkills(items);
+      } catch (err) {
+        $("skills-msg").textContent = "拖拽导入失败：" + err.message;
+      }
+    });
+  }
+  const box = $("skills-list");
+  let data;
+  try {
+    data = await api("/skills");
+  } catch (err) {
+    box.innerHTML = '<div class="empty">读取失败：' + esc(err.message) + "</div>";
+    return;
+  }
+  window.__skillsData = data;
+
+  box.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "job-head";
+  head.textContent = `已安装 ${data.skills.length} 个技能`
+    + (data.allow_exec ? " · 允许执行自带脚本" : "");
+  box.appendChild(head);
+
+  if (!data.enabled) {
+    const warn = document.createElement("div");
+    warn.className = "hint";
+    warn.textContent = "技能总开关是关的（SKILLS_ENABLED=false），模型看不到任何技能。";
+    box.appendChild(warn);
+  }
+  if (!data.skills.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "还没有技能。传一个 zip，或选一个含 SKILL.md 的目录（格式见 README「技能」一节）。";
+    box.appendChild(empty);
+  }
+  data.skills.forEach((s) => box.appendChild(skillRow(s)));
+
+  (data.errors || []).forEach((e) => {
+    const line = document.createElement("div");
+    line.className = "hint";
+    line.textContent = "⚠ " + e;
+    box.appendChild(line);
+  });
+
+  const foot = document.createElement("div");
+  foot.className = "hint";
+  foot.textContent = `目录：${data.dir} · 提示词里最多列出 ${data.max_in_prompt} 个技能`;
+  box.appendChild(foot);
+
+  // 新建/导入完直接把编辑器打开，省一次点击
+  if (pendingEdit) {
+    const target = pendingEdit;
+    pendingEdit = "";
+    const row = [...box.querySelectorAll(".tool-row")].find((el) => el.dataset.name === target);
+    const btn = row && row.querySelector(".btn-edit");
+    if (btn) btn.click();
+  }
 }
 
 /* ---------------- 资料整理 ---------------- */

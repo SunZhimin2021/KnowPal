@@ -18,8 +18,15 @@ COPY requirements.txt ./
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.txt
 
+# uv（提供 uvx）：mcp_servers.json 里可以直接写 command=uvx 跑现成的 Python MCP 服务器，
+# 不用为了接一个社区服务器去改镜像。单独一层，改 requirements 时不影响这层缓存。
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" uv
+
 COPY app ./app
 COPY static ./static
+# 示例 MCP 服务器（mcp/example_server.py）。配置在仓库根目录的 mcp_servers.json，
+# 由 docker-compose 挂到 /data/mcp/mcp_servers.json。
+COPY mcp ./mcp
 
 EXPOSE 8080
 

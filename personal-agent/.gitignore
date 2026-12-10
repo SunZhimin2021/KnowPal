@@ -7,7 +7,16 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+# 自测脚本写的临时 MCP 配置
+.mcp_test_servers.json
+# 技能的启停状态（每台机器自己决定，不进版本库）
+skills/.state.json
+# 调语音时留下的临时调试页，不是功能
+static/_worklet_test.html
 
 # 画像是私人的：模板入库，真实内容留本机
 memory/profile.yaml
 memory/*.local.yaml
+
+# 语音模型 1.5G，别人自己下（scripts/fetch_voice_model.sh）
+voice/models/
